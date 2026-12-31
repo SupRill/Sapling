@@ -1,0 +1,84 @@
+[package]
+name = "sapling"
+version = "1.0.0"
+edition = "2021"
+description = "Sapling — a macOS-style dock, menu bar and notch for Windows 11, based on Canopy by ChrisZo11"
+license = "MIT"
+repository = "https://github.com/SupRill/Sapling"
+readme = "README.md"
+keywords = ["windows", "macos", "dock", "menubar", "shell"]
+categories = ["os::windows-apis"]
+
+[dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Accessibility",
+    "Win32_System_Power",
+    "Win32_System_Shutdown",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Console",
+    "Win32_System_Kernel",
+    "Win32_Security",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Media_KernelStreaming",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Devices_Bluetooth",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Devices_Display",
+    "Win32_System_Wmi",
+    "Win32_System_IO",
+    "Win32_System_WinRT",
+    "Win32_Networking_WinHttp",
+    "Devices_Radios",
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Rfcomm",
+    "Media_Control",
+    "Storage_Streams",
+    "Graphics_Imaging",
+    "Foundation",
+    "ApplicationModel",
+    "UI_Notifications",
+    "UI_Notifications_Management",
+    "Foundation_Collections",
+] }
+tiny-skia = "0.11"
+fontdue = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+fuzzy-matcher = "0.3"
+meval = "0.2"
+log = { version = "0.4", features = ["std"] }
+urlencoding = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
