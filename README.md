@@ -45,6 +45,8 @@ The bar along the top belongs to whichever app is in front, with File, Edit, Vie
 
 A gap in the leaves at the top centre. Rest the mouse on it and it opens.
 
+<img src="assets/readme/notch.webp" width="100%" alt="Clip: the mouse touches the notch, it opens into a music player with live PC stats, and synced lyrics slide out">
+
 - Media controls, seeking and synced lyrics
 - A shelf to drop files on, and a countdown timer
 - A call card with microphone mute
@@ -57,8 +59,8 @@ What appears between the bar and the dock when you call for it.
 
 <table>
 <tr>
-<td width="50%"><img src="assets/readme/spotlight.png" alt="Spotlight with results for the word term"></td>
-<td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/switcher-dark.png"><img src="assets/readme/switcher-light.png" alt="App switcher showing four open apps"></picture></td>
+<td width="50%"><img src="assets/readme/spotlight.webp" alt="Clip: Spotlight works out 365 times 24, then finds the Bluetooth settings page"></td>
+<td width="50%"><img src="assets/readme/switcher.webp" alt="Clip: the mouse moves across the app switcher and picks each app in turn"></td>
 </tr>
 <tr>
 <td><b>Spotlight</b> opens apps and Windows settings, does sums, searches the web, and learns what you pick.</td>
@@ -69,6 +71,8 @@ What appears between the bar and the dock when you call for it.
 ### The forest floor: dock
 
 Everything grows from here.
+
+<img src="assets/readme/dock.webp" width="100%" alt="Clip: the mouse slides along the dock and the icons grow under it, each with its name">
 
 - Icons grow under the mouse and bounce while an app starts
 - One to three dots show how many windows an app has open
@@ -105,10 +109,7 @@ cargo build --release
 
 </details>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/settings-dark.png">
-  <img src="assets/readme/settings-light.png" width="100%" alt="The Sapling settings window">
-</picture>
+<img src="assets/readme/settings.webp" width="100%" alt="Clip: a tour of the settings window, through General, Dock, Menu Bar, Notch and Shortcuts">
 
 <details>
 <summary><b>Command line</b></summary>
@@ -226,6 +227,6 @@ Run the tests with `cargo test`.
 
 Sapling is a fork of [Canopy](https://github.com/ChrisZo11/Canopy) v0.5.5 by [ChrisZo11](https://github.com/ChrisZo11). Most of what you see here started there. Both are under the [MIT license](LICENSE).
 
-Not affiliated with Apple or Microsoft. The screenshots are real captures of Sapling, placed over the artwork above.
+Not affiliated with Apple or Microsoft. The clips are real recordings of Sapling, trimmed, with the artwork as wallpaper and a silent stand-in track; the first screenshot is put together from separate captures.
 
 <img src="assets/readme/roots.svg" width="100%" alt="Roots spreading through the soil">
