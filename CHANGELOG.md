@@ -2,16 +2,13 @@
 
 Sapling 1.0.0 is a fork of Canopy 0.5.5. Entries below 1.0.0 are Canopy's own.
 
-## [Unreleased]
+## [1.0.0] - 2026-12-31
 
 - Dock: icons bounce while an app starts, running apps keep their place, and magnification follows the mouse without lag.
 - Menu bar: the app name opens a menu (Hide, Hide Others, Quit), open titles stay highlighted, and moving along the bar switches between open menus and panels.
 - App switcher: mouse, arrow keys and H; Alt+` goes through all windows of an app.
 - Spotlight learns what you pick for the text you type.
 - Animations stop when "Animation effects" is off in Windows; the taskbar's auto-hide is set again after Explorer restarts; the dock and notch follow scale changes.
-
-## [1.0.0] - 2026-12-29
-
 - Renamed to Sapling, with its own data folder, icon and startup entry; automatic updates off.
 - Added notifications under the calendar and the current song in the menu bar.
 - Lyrics lookups are limited to songs; versioned app installs share their pin's Dock icon.

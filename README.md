@@ -1,5 +1,18 @@
 <div align="center">
 
+<img src="assets/readme/icon.svg" width="84" alt="Sapling icon">
+
+# Sapling
+
+A macOS-style dock, menu bar, notch, Spotlight and Alt+Tab for Windows 11.<br>
+One small native app. Nothing to install alongside it.
+
+![Release v1.0.0](https://img.shields.io/badge/release-v1.0.0-f0723a)
+![Windows 11 x64](https://img.shields.io/badge/Windows-11%20x64-0078d4)
+[![License MIT](https://img.shields.io/badge/license-MIT-2fd158)](LICENSE)
+
+[**Download**](https://github.com/SupRill/Sapling/releases/latest)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-night.svg">
   <img src="assets/readme/hero-day.svg" width="100%" alt="Sapling: a Mac-style dock, menu bar and notch for Windows 11, grown from Canopy. A young tree grows out of the dock, under a forest canopy that forms the menu bar.">
@@ -72,7 +85,16 @@ Hiding the taskbar is the risky part, so a second small process watches the firs
 
 ## Plant it
 
-There is no ready-made download yet, so you build it yourself. You need Windows 11 and [Rust](https://rustup.rs).
+Get it from the [latest release](https://github.com/SupRill/Sapling/releases/latest): `Sapling-Setup.exe` installs it, `sapling.exe` runs on its own. The files are not signed, so Windows may warn you the first time: choose **More info**, then **Run anyway**.
+
+Open it and press **Start Sapling**, and the dock appears.
+
+<details>
+<summary><b>Build it yourself</b></summary>
+
+<br>
+
+You need Windows 11 and [Rust](https://rustup.rs).
 
 ```powershell
 git clone https://github.com/SupRill/Sapling.git
@@ -81,7 +103,7 @@ cargo build --release
 .\target\release\sapling.exe
 ```
 
-That opens the settings window. Press **Start Sapling** and the dock appears.
+</details>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/settings-dark.png">
