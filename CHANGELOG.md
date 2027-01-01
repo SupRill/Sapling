@@ -2,7 +2,7 @@
 
 Sapling 1.0.0 is a fork of Canopy 0.5.5. Entries below 1.0.0 are [Canopy's](https://github.com/ChrisZo11/Canopy) own.
 
-## [1.0.1] - Unreleased
+## [1.0.1] - 2027-01-01
 
 - Check for and install updates from the launcher, under System. Sapling also checks on its own unless you turn that off.
 - Sapling starts faster: the menu bar appears while the taskbar, open apps and Dock icons are still loading.
