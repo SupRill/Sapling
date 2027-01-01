@@ -386,7 +386,7 @@ fn run_shell(demo: DemoMode) {
         unsafe {
             let _ = SetTimer(core_hwnd, TIMER_DEMO, 2000, None);
         }
-    } else if updater::ENABLED && cfg.updates.auto_check {
+    } else if cfg.updates.auto_check {
         unsafe {
             let _ = SetTimer(core_hwnd, TIMER_UPDATE_CHECK, 30_000, None);
         }
@@ -819,7 +819,7 @@ fn apply_new_config(cfg: Config) {
     notch::apply_config(&cfg, h);
     if !is_demo_mode() {
         unsafe {
-            if updater::ENABLED && cfg.updates.auto_check {
+            if cfg.updates.auto_check {
                 let _ = SetTimer(h, TIMER_UPDATE_CHECK, 3_600_000, None);
             } else {
                 let _ = KillTimer(h, TIMER_UPDATE_CHECK);

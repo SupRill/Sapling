@@ -7,7 +7,7 @@
 A macOS-style dock, menu bar, notch, Spotlight and Alt+Tab for Windows 11.<br>
 One small native app. Nothing to install alongside it.
 
-![Release v1.0.0](https://img.shields.io/badge/release-v1.0.0-f0723a)
+![Release v1.0.1](https://img.shields.io/badge/release-v1.0.1-f0723a)
 ![Windows 11 x64](https://img.shields.io/badge/Windows-11%20x64-0078d4)
 [![License MIT](https://img.shields.io/badge/license-MIT-2fd158)](LICENSE)
 
@@ -85,13 +85,13 @@ Everything grows from here.
 Hiding the taskbar is the risky part, so a second small process watches the first. If Sapling crashes or is killed, the watchdog brings the taskbar back.
 
 > [!TIP]
-> If the taskbar ever stays hidden, press <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>Q</kbd>, or run `sapling.exe --restore`.
+> While Sapling runs, <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>Q</kbd> quits it and brings the taskbar back. If the taskbar stays hidden after Sapling has gone, run `sapling.exe --restore`.
 
 ## Plant it
 
 Get it from the [latest release](https://github.com/SupRill/Sapling/releases/latest): `Sapling-Setup.exe` installs it, `sapling.exe` runs on its own. The files are not signed, so Windows may warn you the first time: choose **More info**, then **Run anyway**.
 
-Open it and press **Start Sapling**, and the dock appears.
+Open it and press **Start Sapling**, and the dock appears. To update later, open the settings window and go to **System**, then **Software Update**.
 
 <details>
 <summary><b>Build it yourself</b></summary>
@@ -154,7 +154,7 @@ Most things have a switch in the settings window. Everything is stored in `%APPD
 | `dock.autoHide` | `false` | Hide the dock until you reach for it |
 | `menuBar.clockFormat` | `"ddd d MMM  HH:mm"` | Clock text |
 | `spotlight.hotkey` | `"Alt+Space"` | Also `"Win+Space"` or `"Ctrl+Space"` |
-| `notch.idleStyle` | `"notch"` | Notch, pill or auto-hide |
+| `notch.idleStyle` | `"notch"` | Also `"pill"` or `"autoHide"` |
 
 </details>
 
@@ -177,7 +177,7 @@ A plugin is a folder with a `plugin.json`. This one shows "Hi" in the menu bar.
 { "bar": { "text": "Hi" } }
 ```
 
-Use `"mode": "poll"` with a `"command"` to run a program that prints the same JSON. Plugins run with your own permissions, so only add ones you trust.
+Use `"mode": "poll"` with a `"command"` list to run a program that prints the same JSON. Plugins run with your own permissions, so only add ones you trust.
 
 </details>
 
@@ -186,7 +186,7 @@ Use `"mode": "poll"` with a `"command"` to run a program that prints the same JS
 
 <br>
 
-Song title and artist go to [lrclib.net](https://lrclib.net) to find lyrics, only while lyrics are switched on and in use. Browser video titles are filtered out where Sapling can recognise them. Web searches open in your browser when you ask for one. Sapling checks GitHub for new versions; you can turn that off in the launcher under System, and it installs updates by itself only if you switch that on. Plugins you add can do their own networking.
+Song title and artist go to [lrclib.net](https://lrclib.net) to find lyrics, only while lyrics are switched on and the lyrics drawer is open. Browser video titles are filtered out where Sapling can recognise them. Web searches open in your browser when you ask for one. Sapling checks GitHub for new versions automatically and does not install them by itself. You can change both in the settings window, under **System**, then **Software Update**. Plugins you add can do their own networking.
 
 </details>
 
@@ -199,7 +199,7 @@ A tree keeps every year it has lived. The heartwood here is Canopy; the green ri
   <img src="assets/readme/rings-day.svg" width="100%" alt="Tree rings. From the centre: Canopy 0.1 and 0.2, the first dock and menu bar, then the launcher. Canopy 0.3, dock auto-hide and panels. Canopy 0.4, tray apps and plugins. Canopy 0.5, the notch and lyrics. Outer ring: Sapling 1.0, notifications, the song in the menu bar, one icon per app.">
 </picture>
 
-**Next ring:** a dock and bar on the second monitor, icons that bounce when an app wants you, folders in the dock, and window previews. The research behind it is in [RESEARCH.md](RESEARCH.md), and every change is in the [changelog](CHANGELOG.md).
+**Next ring:** a dock and bar on the second monitor, icons that bounce when an app wants you, folders in the dock, and window previews. Every change is in the [changelog](CHANGELOG.md).
 
 > [!NOTE]
 > Sapling is young. For now the dock and bar only show on the main screen, while the taskbar is hidden on all of them.
@@ -216,7 +216,11 @@ A tree keeps every year it has lived. The heartwood here is Canopy; the green ri
 | Spotlight and switcher | `spotlight` `appindex` `switcher` `hooks` |
 | Dock | `dock` `tracker` `activate` `browser_profiles` |
 | Taskbar safety | `taskbar` `watchdog` `crash` `runtime` |
-| Settings window | `launcher_ui` `config` `startup` |
+| Settings window and updates | `launcher_ui` `config` `startup` `updater` |
+| System state and notifications | `sysctrl` `notifications` |
+| Status plugins | `plugins` |
+| About and Force Quit | `about` `forcequit` |
+| Core and shared helpers | `main` `launcher` `tray` `msg` `logger` `frameclock` |
 | Drawing | `gfx/` `theme` |
 
 Run the tests with `cargo test`.

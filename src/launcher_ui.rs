@@ -3909,44 +3909,42 @@ impl LauncherState {
 
     fn draw_tab_system(&self, ctx: &mut ContentCtx<'_>, x: f32, mut y: f32, w: f32) -> f32 {
         let s = ctx.s;
-        if updater::ENABLED {
-            ctx.section_label(x, y, "Software Update");
-            y += 22.0 * s;
-            let upd_status_h = if matches!(self.update_status, UpdateStatus::Downloading { .. }) {
-                82.0 * s
-            } else {
-                68.0 * s
-            };
-            let tog_h = 54.0 * s;
-            let upd_card_h = upd_status_h + tog_h * 2.0;
-            ctx.draw_card(x, y, w, upd_card_h);
-            self.draw_software_update_row(ctx, x, y, w, upd_status_h);
-            ctx.draw_divider(x + 16.0 * s, y + upd_status_h, w - 32.0 * s);
-            ctx.draw_toggle_row(
-                x,
-                y + upd_status_h,
-                w,
-                tog_h,
-                "Check for Updates Automatically",
-                "Periodically check for new Sapling versions",
-                self.cfg.updates.auto_check,
-                ToggleKey::AutoCheckUpdates,
-                Action::ToggleAutoCheckUpdates,
-            );
-            ctx.draw_divider(x + 16.0 * s, y + upd_status_h + tog_h, w - 32.0 * s);
-            ctx.draw_toggle_row(
-                x,
-                y + upd_status_h + tog_h,
-                w,
-                tog_h,
-                "Install Updates Automatically",
-                "Download and apply verified updates in the background",
-                self.cfg.updates.auto_install,
-                ToggleKey::AutoInstallUpdates,
-                Action::ToggleAutoInstallUpdates,
-            );
-            y += upd_card_h + 18.0 * s;
-        }
+        ctx.section_label(x, y, "Software Update");
+        y += 22.0 * s;
+        let upd_status_h = if matches!(self.update_status, UpdateStatus::Downloading { .. }) {
+            82.0 * s
+        } else {
+            68.0 * s
+        };
+        let tog_h = 54.0 * s;
+        let upd_card_h = upd_status_h + tog_h * 2.0;
+        ctx.draw_card(x, y, w, upd_card_h);
+        self.draw_software_update_row(ctx, x, y, w, upd_status_h);
+        ctx.draw_divider(x + 16.0 * s, y + upd_status_h, w - 32.0 * s);
+        ctx.draw_toggle_row(
+            x,
+            y + upd_status_h,
+            w,
+            tog_h,
+            "Check for Updates Automatically",
+            "Periodically check for new Sapling versions",
+            self.cfg.updates.auto_check,
+            ToggleKey::AutoCheckUpdates,
+            Action::ToggleAutoCheckUpdates,
+        );
+        ctx.draw_divider(x + 16.0 * s, y + upd_status_h + tog_h, w - 32.0 * s);
+        ctx.draw_toggle_row(
+            x,
+            y + upd_status_h + tog_h,
+            w,
+            tog_h,
+            "Install Updates Automatically",
+            "Download and apply verified updates in the background",
+            self.cfg.updates.auto_install,
+            ToggleKey::AutoInstallUpdates,
+            Action::ToggleAutoInstallUpdates,
+        );
+        y += upd_card_h + 18.0 * s;
 
         ctx.section_label(x, y, "Emergency Recovery");
         y += 22.0 * s;

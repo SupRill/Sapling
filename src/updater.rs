@@ -34,7 +34,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Never point these at Canopy: its update would replace Sapling.
-pub const ENABLED: bool = true;
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/SupRill/Sapling/releases/latest";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/SupRill/Sapling/releases";
 
@@ -150,7 +149,7 @@ pub fn check_now(
     relaunch_launcher: bool,
     notify_hwnd: Option<isize>,
 ) {
-    if !ENABLED || (!force && !should_auto_check()) {
+    if !force && !should_auto_check() {
         return;
     }
     if BUSY

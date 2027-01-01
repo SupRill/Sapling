@@ -93,7 +93,7 @@ pub fn show(menu_hwnd: HWND, screen_x: i32, screen_y: i32, core_hwnd: HWND) {
                 let label = format!("Install Update (v{ver})…");
                 let wide: Vec<u16> = OsStr::new(&label).encode_wide().chain(Some(0)).collect();
                 let _ = AppendMenuW(sub_ms, MF_STRING, CMD_CHECK_UPDATES, PCWSTR(wide.as_ptr()));
-            } else if crate::updater::ENABLED {
+            } else {
                 let _ = AppendMenuW(sub_ms, MF_STRING, CMD_CHECK_UPDATES, w!("Check for Updates…"));
             }
             let _ = AppendMenuW(sub_ms, MF_SEPARATOR, 0, None);

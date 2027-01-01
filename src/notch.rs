@@ -6826,7 +6826,9 @@ mod tests {
             assert!(frames < 2_000 && st.hud_active);
             assert_eq!((st.cur_hud_t.val, st.cur_hud_val.val), (1.0, 0.8));
             st.on_timer(TIMER_HUD_TIMEOUT);
-            assert!(!st.hud_active && st.step_frame());
+            assert!(!st.hud_active);
+            // With Windows' animation effects off, as on CI, closing takes a single frame.
+            assert_eq!(st.step_frame(), crate::theme::animations_enabled());
         });
         frameclock::set_animating(false);
         destroy();

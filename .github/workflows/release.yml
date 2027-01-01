@@ -34,6 +34,8 @@ jobs:
           $ErrorActionPreference = "Stop"
           $refName = "${{ github.ref_name }}"
           $ver = $refName -replace '^v', ''
+          # A mismatched tag would make the updater offer the same release again and again.
+          if (-not (Select-String -Path Cargo.toml -Pattern "^version = `"$([regex]::Escape($ver))`"" -Quiet)) { throw "Tag $refName does not match the Cargo.toml version" }
 
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
@@ -75,15 +77,13 @@ jobs:
           body: |
             ## Downloads
 
-            Choose whichever format you prefer:
+            - **`Sapling-Setup.exe`**: installer for the current user, with Start Menu shortcuts, optional start with Windows and an uninstaller.
+            - **`sapling.exe`**: portable, about 3 MB, nothing else to install. Double-click to open the launcher, or run `sapling.exe --shell` to start the shell.
 
-            - **`Sapling-Setup.exe`** — 1-click Windows installer (per-user install, Start Menu shortcuts, optional launch at Windows startup, clean uninstaller).
-            - **`sapling.exe`** — Standalone portable executable (~3 MB, zero runtime dependencies — double-click to open the Sapling Launcher, or run `sapling.exe --shell` to start the shell directly).
+            Needs 64-bit Windows 11. The files are not code-signed, so SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**.
 
-            > **Requirements:** Windows 11 (64-bit). Because releases are not yet Authenticode-signed, Windows SmartScreen may show *"Windows protected your PC"* — click **More info** → **Run anyway**.
-
-            ### Emergency Recovery
-            If Sapling ever exits unexpectedly while the taskbar is hidden, press **`Ctrl+Alt+Shift+Q`** or run:
+            ### Recovery
+            While Sapling is running, **Ctrl+Alt+Shift+Q** quits it and brings the taskbar back. If the taskbar stays hidden after Sapling has closed, run:
             ```powershell
             sapling.exe --restore
             ```

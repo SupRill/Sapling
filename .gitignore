@@ -2,9 +2,6 @@ target/
 dist/
 **/*.rs.bk
 *.log
-spec.md
-.agents/
-AGENTS.md
 /toolchain/
 /Sapling.exe
 /shots/

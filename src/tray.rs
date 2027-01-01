@@ -87,7 +87,7 @@ impl TrayIcon {
                 let label = format!("Install Update (v{ver})…");
                 let wide: Vec<u16> = OsStr::new(&label).encode_wide().chain(Some(0)).collect();
                 let _ = AppendMenuW(hmenu, MF_STRING, CMD_CHECK_UPDATES, PCWSTR(wide.as_ptr()));
-            } else if crate::updater::ENABLED {
+            } else {
                 let _ = AppendMenuW(hmenu, MF_STRING, CMD_CHECK_UPDATES, w!("Check for Updates…"));
             }
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
