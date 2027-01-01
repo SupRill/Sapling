@@ -178,10 +178,7 @@ pub struct ProfileBadgeSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedProfile {
     pub spec: ProfilePinSpec,
-    pub browser_name: String,
     pub profile_name: String,
-    pub is_default: bool,
-    pub badge: ProfileBadgeSpec,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,7 +203,6 @@ pub struct ChromiumProfileMeta {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChromiumStore {
-    pub user_data_dir: PathBuf,
     pub last_used: Option<String>,
     pub profiles: Vec<ChromiumProfileMeta>,
 }
@@ -265,6 +261,7 @@ static CMDLINE_CACHE: OnceLock<Mutex<CmdlineCache>> = OnceLock::new();
 
 thread_local! {
     static BADGED_ICON_CACHE: RefCell<HashMap<String, Rc<Pixmap>>> = RefCell::new(HashMap::new());
+    static BROWSER_NAMES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
 }
 
 fn store_cache() -> &'static Mutex<HashMap<String, CachedStore>> {
@@ -570,6 +567,13 @@ pub fn launch_profile_with_files(spec: &ProfilePinSpec, files: &[String]) {
     crate::launcher::open_with_raw_args(&exe, &full_args);
 }
 
+fn set_if_not_blank(slot: &mut Option<String>, val: &str) {
+    let v = val.trim();
+    if !v.is_empty() {
+        *slot = Some(v.to_string());
+    }
+}
+
 pub fn parse_chromium_cmdline(cmd: &str) -> ChromiumCmdFlags {
     let mut flags = ChromiumCmdFlags::default();
     let args = split_windows_cmdline(cmd);
@@ -582,29 +586,17 @@ pub fn parse_chromium_cmdline(cmd: &str) -> ChromiumCmdFlags {
         } else if low == "--incognito" || low == "--inprivate" {
             flags.is_private = true;
         } else if let Some(val) = strip_prefix_ignore_ascii_case(a, "--profile-directory=") {
-            let v = val.trim();
-            if !v.is_empty() {
-                flags.profile_dir = Some(v.to_string());
-            }
+            set_if_not_blank(&mut flags.profile_dir, val);
         } else if low == "--profile-directory" {
             if let Some(next) = args.get(i + 1) {
-                let v = next.trim();
-                if !v.is_empty() {
-                    flags.profile_dir = Some(v.to_string());
-                }
+                set_if_not_blank(&mut flags.profile_dir, next);
                 i += 1;
             }
         } else if let Some(val) = strip_prefix_ignore_ascii_case(a, "--user-data-dir=") {
-            let v = val.trim();
-            if !v.is_empty() {
-                flags.user_data_dir = Some(v.to_string());
-            }
+            set_if_not_blank(&mut flags.user_data_dir, val);
         } else if low == "--user-data-dir" {
             if let Some(next) = args.get(i + 1) {
-                let v = next.trim();
-                if !v.is_empty() {
-                    flags.user_data_dir = Some(v.to_string());
-                }
+                set_if_not_blank(&mut flags.user_data_dir, next);
                 i += 1;
             }
         }
@@ -624,25 +616,16 @@ pub fn parse_gecko_cmdline(cmd: &str) -> GeckoCmdFlags {
             flags.is_private = true;
         } else if low == "-p" || low == "--p" {
             if let Some(next) = args.get(i + 1) {
-                let v = next.trim();
-                if !v.is_empty() {
-                    flags.profile_name = Some(v.to_string());
-                }
+                set_if_not_blank(&mut flags.profile_name, next);
                 i += 1;
             }
         } else if let Some(val) = strip_prefix_ignore_ascii_case(a, "--profile=")
             .or_else(|| strip_prefix_ignore_ascii_case(a, "-profile="))
         {
-            let v = val.trim();
-            if !v.is_empty() {
-                flags.profile_path = Some(v.to_string());
-            }
+            set_if_not_blank(&mut flags.profile_path, val);
         } else if low == "-profile" || low == "--profile" {
             if let Some(next) = args.get(i + 1) {
-                let v = next.trim();
-                if !v.is_empty() {
-                    flags.profile_path = Some(v.to_string());
-                }
+                set_if_not_blank(&mut flags.profile_path, next);
                 i += 1;
             }
         }
@@ -753,7 +736,6 @@ pub fn parse_chromium_local_state(json: &str, user_data_dir: &Path) -> Option<Ch
     profiles[default_idx].is_default = true;
 
     Some(ChromiumStore {
-        user_data_dir: user_data_dir.to_path_buf(),
         last_used,
         profiles,
     })
@@ -1059,6 +1041,15 @@ fn resolve_browser_exe_for_query(entry: &str) -> Option<String> {
 }
 
 pub fn browser_name_for_exe(exe: &str) -> String {
+    if let Some(name) = BROWSER_NAMES.with(|c| c.borrow().get(exe).cloned()) {
+        return name;
+    }
+    let name = read_browser_name(exe);
+    BROWSER_NAMES.with(|c| c.borrow_mut().insert(exe.to_string(), name.clone()));
+    name
+}
+
+fn read_browser_name(exe: &str) -> String {
     if let Some(desc) = tracker::exe_file_description(exe) {
         if !desc.trim().is_empty() {
             return desc.trim().to_string();
@@ -1101,10 +1092,32 @@ fn load_chromium_store_cached(user_data_dir: &Path) -> Option<ChromiumStore> {
                     _ => None,
                 };
             }
+            // Browsers rewrite this file all the time and parsing it is slow, so use what we have
+            // and read the new version on a thread. The next lookup gets it.
+            if let (Some(CachedStoreData::Chromium(old)), true) = (&entry.data, mtime.is_some()) {
+                let old = old.clone();
+                let dir = user_data_dir.to_path_buf();
+                let spawned = std::thread::Builder::new()
+                    .name("profile-store".into())
+                    .spawn(move || read_chromium_store(&dir, key, mtime));
+                if spawned.is_ok() {
+                    entry.last_checked = now;
+                }
+                return Some(old);
+            }
         }
     }
 
-    let parsed = fs::read_to_string(&local_state)
+    read_chromium_store(user_data_dir, key, mtime)
+}
+
+/// Parses `Local State` and caches the result under `key`.
+fn read_chromium_store(
+    user_data_dir: &Path,
+    key: String,
+    mtime: Option<SystemTime>,
+) -> Option<ChromiumStore> {
+    let parsed = fs::read_to_string(user_data_dir.join("Local State"))
         .ok()
         .and_then(|text| parse_chromium_local_state(&text, user_data_dir));
 
@@ -1113,7 +1126,7 @@ fn load_chromium_store_cached(user_data_dir: &Path) -> Option<ChromiumStore> {
             key,
             CachedStore {
                 mtime,
-                last_checked: now,
+                last_checked: Instant::now(),
                 data: parsed.clone().map(CachedStoreData::Chromium),
             },
         );
@@ -1476,22 +1489,24 @@ fn title_is_gecko_private(title: &str) -> bool {
         || low.ends_with("(private browsing)")
 }
 
+/// Badge without an avatar image.
+fn plain_badge(kind: ProfileKind, display_name: String, color_rgba: [u8; 4]) -> ProfileBadgeSpec {
+    ProfileBadgeSpec {
+        kind,
+        display_name,
+        avatar_path: None,
+        avatar_mtime: 0,
+        color_rgba,
+    }
+}
+
 fn make_special_badge(
     kind: ProfileKind,
     engine: BrowserEngine,
     browser_exe: &str,
-) -> (String, ProfileBadgeSpec) {
-    match kind {
-        ProfileKind::Guest => (
-            "Guest".to_string(),
-            ProfileBadgeSpec {
-                kind,
-                display_name: "Guest".to_string(),
-                avatar_path: None,
-                avatar_mtime: 0,
-                color_rgba: [95, 99, 104, 255],
-            },
-        ),
+) -> ProfileBadgeSpec {
+    let (label, color_rgba) = match kind {
+        ProfileKind::Guest => ("Guest", [95, 99, 104, 255]),
         ProfileKind::Private => {
             let label = if exe_stem_lower(browser_exe) == "msedge" {
                 "InPrivate"
@@ -1500,28 +1515,50 @@ fn make_special_badge(
             } else {
                 "Incognito"
             };
-            (
-                label.to_string(),
-                ProfileBadgeSpec {
-                    kind,
-                    display_name: label.to_string(),
-                    avatar_path: None,
-                    avatar_mtime: 0,
-                    color_rgba: [43, 45, 56, 255],
-                },
-            )
+            (label, [43, 45, 56, 255])
         }
-        ProfileKind::Regular => (
-            String::new(),
-            ProfileBadgeSpec {
-                kind,
-                display_name: String::new(),
-                avatar_path: None,
-                avatar_mtime: 0,
-                color_rgba: [10, 132, 255, 255],
-            },
-        ),
+        ProfileKind::Regular => ("", [10, 132, 255, 255]),
+    };
+    plain_badge(kind, label.to_string(), color_rgba)
+}
+
+fn make_resolution(
+    spec: ProfilePinSpec,
+    browser_name: &str,
+    show_profile_identity: bool,
+    badge: ProfileBadgeSpec,
+) -> DockProfileResolution {
+    DockProfileResolution {
+        spec,
+        browser_name: browser_name.to_string(),
+        profile_name: badge.display_name.clone(),
+        show_profile_identity,
+        tooltip_label: format_dock_label(browser_name, &badge.display_name, show_profile_identity),
+        badge,
     }
+}
+
+/// Last component of a profile path, or the whole path when it has none.
+fn path_label(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path)
+        .to_string()
+}
+
+fn find_gecko_profile<'a>(
+    profiles: &'a [GeckoProfileMeta],
+    path: Option<&str>,
+    name: Option<&str>,
+) -> Option<&'a GeckoProfileMeta> {
+    path.and_then(|want| {
+        let norm = normalize_path(want);
+        profiles
+            .iter()
+            .find(|p| normalize_path(&p.path.to_string_lossy()).eq_ignore_ascii_case(&norm))
+    })
+    .or_else(|| name.and_then(|want| profiles.iter().find(|p| p.name.eq_ignore_ascii_case(want))))
 }
 
 fn match_chromium_profile_from_aumid<'a>(
@@ -1563,7 +1600,7 @@ fn build_chromium_resolution(
     matched: Option<&ChromiumProfileMeta>,
 ) -> DockProfileResolution {
     if kind != ProfileKind::Regular {
-        let (pname, badge) = make_special_badge(kind, BrowserEngine::Chromium, exe);
+        let badge = make_special_badge(kind, BrowserEngine::Chromium, exe);
         let pid = if kind == ProfileKind::Guest {
             GUEST_PROFILE_ID
         } else {
@@ -1576,15 +1613,7 @@ fn build_chromium_resolution(
             user_data_dir: explicit_user_data_dir,
             kind,
         };
-        let tooltip_label = format_dock_label(browser_name, &pname, true);
-        return DockProfileResolution {
-            spec,
-            browser_name: browser_name.to_string(),
-            profile_name: pname,
-            show_profile_identity: true,
-            badge,
-            tooltip_label,
-        };
+        return make_resolution(spec, browser_name, true, badge);
     }
 
     let meta = matched
@@ -1605,15 +1634,7 @@ fn build_chromium_resolution(
         avatar_mtime: meta.avatar_mtime,
         color_rgba: meta.color_rgba,
     };
-    let tooltip_label = format_dock_label(browser_name, &meta.name, show);
-    DockProfileResolution {
-        spec,
-        browser_name: browser_name.to_string(),
-        profile_name: meta.name.clone(),
-        show_profile_identity: show,
-        badge,
-        tooltip_label,
-    }
+    make_resolution(spec, browser_name, show, badge)
 }
 
 fn build_gecko_resolution(
@@ -1626,7 +1647,7 @@ fn build_gecko_resolution(
     explicit_name: Option<&str>,
 ) -> DockProfileResolution {
     if kind != ProfileKind::Regular {
-        let (pname, badge) = make_special_badge(kind, BrowserEngine::Gecko, exe);
+        let badge = make_special_badge(kind, BrowserEngine::Gecko, exe);
         let spec = ProfilePinSpec {
             engine: BrowserEngine::Gecko,
             exe: exe.to_string(),
@@ -1634,15 +1655,7 @@ fn build_gecko_resolution(
             user_data_dir: None,
             kind,
         };
-        let tooltip_label = format_dock_label(browser_name, &pname, true);
-        return DockProfileResolution {
-            spec,
-            browser_name: browser_name.to_string(),
-            profile_name: pname,
-            show_profile_identity: true,
-            badge,
-            tooltip_label,
-        };
+        return make_resolution(spec, browser_name, true, badge);
     }
 
     if let Some(meta) = matched
@@ -1657,31 +1670,12 @@ fn build_gecko_resolution(
             user_data_dir: None,
             kind: ProfileKind::Regular,
         };
-        let badge = ProfileBadgeSpec {
-            kind: ProfileKind::Regular,
-            display_name: meta.name.clone(),
-            avatar_path: None,
-            avatar_mtime: 0,
-            color_rgba: meta.color_rgba,
-        };
-        let tooltip_label = format_dock_label(browser_name, &meta.name, show);
-        return DockProfileResolution {
-            spec,
-            browser_name: browser_name.to_string(),
-            profile_name: meta.name.clone(),
-            show_profile_identity: show,
-            badge,
-            tooltip_label,
-        };
+        let badge = plain_badge(ProfileKind::Regular, meta.name.clone(), meta.color_rgba);
+        return make_resolution(spec, browser_name, show, badge);
     }
 
     let (profile_id, profile_name) = if let Some(p) = explicit_path {
-        let lbl = Path::new(p)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(p)
-            .to_string();
-        (format!("path:{p}"), lbl)
+        (format!("path:{p}"), path_label(p))
     } else if let Some(n) = explicit_name {
         (format!("name:{n}"), n.to_string())
     } else {
@@ -1694,22 +1688,9 @@ fn build_gecko_resolution(
         user_data_dir: None,
         kind: ProfileKind::Regular,
     };
-    let badge = ProfileBadgeSpec {
-        kind: ProfileKind::Regular,
-        display_name: profile_name.clone(),
-        avatar_path: None,
-        avatar_mtime: 0,
-        color_rgba: deterministic_profile_color(&format!("gecko:{profile_name}")),
-    };
-    let tooltip_label = format_dock_label(browser_name, &profile_name, true);
-    DockProfileResolution {
-        spec,
-        browser_name: browser_name.to_string(),
-        profile_name,
-        show_profile_identity: true,
-        badge,
-        tooltip_label,
-    }
+    let color = deterministic_profile_color(&format!("gecko:{profile_name}"));
+    let badge = plain_badge(ProfileKind::Regular, profile_name, color);
+    make_resolution(spec, browser_name, true, badge)
 }
 
 fn hwnd_pid(hwnd: HWND) -> u32 {
@@ -1794,23 +1775,28 @@ fn resolve_chromium_group(
 
     let browser_name = browser_name_for_exe(&app.exe);
     let exe_lower = app.exe.to_ascii_lowercase();
-    let explicit_udd = relaunch_cr.user_data_dir.clone();
+    let build_with_dir = |user_data_dir: Option<String>, kind: ProfileKind, matched: Option<&ChromiumProfileMeta>| {
+        build_chromium_resolution(&app.exe, &browser_name, store, user_data_dir, kind, matched)
+    };
+    let build = |kind: ProfileKind, matched: Option<&ChromiumProfileMeta>| {
+        build_with_dir(relaunch_cr.user_data_dir.clone(), kind, matched)
+    };
 
     // Base resolution shared across the group unless a window's title/cmdline overrides it.
     let base_res = |hwnd: HWND, title: &str| -> DockProfileResolution {
         // 1. Relaunch command flags
         if relaunch_cr.is_guest {
-            return build_chromium_resolution(&app.exe, &browser_name, store, explicit_udd.clone(), ProfileKind::Guest, None);
+            return build(ProfileKind::Guest, None);
         }
         if relaunch_cr.is_private {
-            return build_chromium_resolution(&app.exe, &browser_name, store, explicit_udd.clone(), ProfileKind::Private, None);
+            return build(ProfileKind::Private, None);
         }
         if let Some(kind) = title_chromium_special_kind(title) {
-            return build_chromium_resolution(&app.exe, &browser_name, store, explicit_udd.clone(), kind, None);
+            return build(kind, None);
         }
         if let Some(dir) = relaunch_cr.profile_dir.as_deref() {
             if let Some(m) = store.profiles.iter().find(|p| p.dir.eq_ignore_ascii_case(dir)) {
-                return build_chromium_resolution(&app.exe, &browser_name, store, explicit_udd.clone(), ProfileKind::Regular, Some(m));
+                return build(ProfileKind::Regular, Some(m));
             }
         }
 
@@ -1826,7 +1812,7 @@ fn resolve_chromium_group(
                     .iter()
                     .find(|p| p.dir.eq_ignore_ascii_case(parent_name))
                 {
-                    return build_chromium_resolution(&app.exe, &browser_name, store, explicit_udd.clone(), ProfileKind::Regular, Some(m));
+                    return build(ProfileKind::Regular, Some(m));
                 }
             }
         }
@@ -1835,10 +1821,10 @@ fn resolve_chromium_group(
         if let Some(aumid) = app.aumid.as_deref() {
             match match_chromium_profile_from_aumid(aumid, &store.profiles) {
                 Some(Err(kind)) => {
-                    return build_chromium_resolution(&app.exe, &browser_name, store, explicit_udd.clone(), kind, None);
+                    return build(kind, None);
                 }
                 Some(Ok(m)) => {
-                    return build_chromium_resolution(&app.exe, &browser_name, store, explicit_udd.clone(), ProfileKind::Regular, Some(m));
+                    return build(ProfileKind::Regular, Some(m));
                 }
                 None => {}
             }
@@ -1853,7 +1839,7 @@ fn resolve_chromium_group(
                     .iter()
                     .find(|p| p.name.eq_ignore_ascii_case(rname))
                 {
-                    return build_chromium_resolution(&app.exe, &browser_name, store, explicit_udd.clone(), ProfileKind::Regular, Some(m));
+                    return build(ProfileKind::Regular, Some(m));
                 }
             }
         }
@@ -1861,21 +1847,22 @@ fn resolve_chromium_group(
         // 5. Process command line fallback
         if let Some(cmd) = query_process_command_line(hwnd_pid(hwnd), &exe_lower) {
             let cmd_flags = parse_chromium_cmdline(&cmd);
+            let user_data_dir = cmd_flags.user_data_dir.or_else(|| relaunch_cr.user_data_dir.clone());
             if cmd_flags.is_guest {
-                return build_chromium_resolution(&app.exe, &browser_name, store, cmd_flags.user_data_dir.or_else(|| explicit_udd.clone()), ProfileKind::Guest, None);
+                return build_with_dir(user_data_dir, ProfileKind::Guest, None);
             }
             if cmd_flags.is_private {
-                return build_chromium_resolution(&app.exe, &browser_name, store, cmd_flags.user_data_dir.or_else(|| explicit_udd.clone()), ProfileKind::Private, None);
+                return build_with_dir(user_data_dir, ProfileKind::Private, None);
             }
             if let Some(dir) = cmd_flags.profile_dir.as_deref() {
                 if let Some(m) = store.profiles.iter().find(|p| p.dir.eq_ignore_ascii_case(dir)) {
-                    return build_chromium_resolution(&app.exe, &browser_name, store, cmd_flags.user_data_dir.or_else(|| explicit_udd.clone()), ProfileKind::Regular, Some(m));
+                    return build_with_dir(user_data_dir, ProfileKind::Regular, Some(m));
                 }
             }
         }
 
         // 6. Browser default profile
-        build_chromium_resolution(&app.exe, &browser_name, store, explicit_udd.clone(), ProfileKind::Regular, None)
+        build(ProfileKind::Regular, None)
     };
 
     let titles: Vec<String> = app.windows.iter().map(|&w| tracker::window_title(w)).collect();
@@ -1924,14 +1911,7 @@ fn resolve_gecko_group(
 
         let p_name = relaunch_gk.profile_name.as_deref().or(cmd_gk.profile_name.as_deref());
         let p_path = relaunch_gk.profile_path.as_deref().or(cmd_gk.profile_path.as_deref());
-        let matched = p_path
-            .and_then(|pp| {
-                let norm = normalize_path(pp);
-                profiles
-                    .iter()
-                    .find(|m| normalize_path(&m.path.to_string_lossy()).eq_ignore_ascii_case(&norm))
-            })
-            .or_else(|| p_name.and_then(|pn| profiles.iter().find(|m| m.name.eq_ignore_ascii_case(pn))));
+        let matched = find_gecko_profile(&profiles, p_path, p_name);
 
         build_gecko_resolution(
             &app.exe,
@@ -1972,16 +1952,8 @@ pub fn resolve_pinned_profile(entry: &str) -> Option<DockProfileResolution> {
     let browser_name = browser_name_for_exe(&spec.exe);
 
     if spec.kind != ProfileKind::Regular {
-        let (pname, badge) = make_special_badge(spec.kind, spec.engine, &spec.exe);
-        let tooltip_label = format_dock_label(&browser_name, &pname, true);
-        return Some(DockProfileResolution {
-            spec,
-            browser_name,
-            profile_name: pname,
-            show_profile_identity: true,
-            badge,
-            tooltip_label,
-        });
+        let badge = make_special_badge(spec.kind, spec.engine, &spec.exe);
+        return Some(make_resolution(spec, &browser_name, true, badge));
     }
 
     match spec.engine {
@@ -2006,42 +1978,16 @@ pub fn resolve_pinned_profile(entry: &str) -> Option<DockProfileResolution> {
                     }
                 }
             }
-            let pname = spec.profile_id.clone();
-            let badge = ProfileBadgeSpec {
-                kind: ProfileKind::Regular,
-                display_name: pname.clone(),
-                avatar_path: None,
-                avatar_mtime: 0,
-                color_rgba: deterministic_profile_color(&format!("{}:{pname}", spec.profile_id)),
-            };
-            let tooltip_label = format_dock_label(&browser_name, &pname, true);
-            Some(DockProfileResolution {
-                spec,
-                browser_name,
-                profile_name: pname,
-                show_profile_identity: true,
-                badge,
-                tooltip_label,
-            })
+            let color = deterministic_profile_color(&format!("{0}:{0}", spec.profile_id));
+            let badge = plain_badge(ProfileKind::Regular, spec.profile_id.clone(), color);
+            Some(make_resolution(spec, &browser_name, true, badge))
         }
         BrowserEngine::Gecko => {
             let want_name = strip_prefix_ignore_ascii_case(&spec.profile_id, "name:");
             let want_path = strip_prefix_ignore_ascii_case(&spec.profile_id, "path:");
             if let Some(profiles_ini) = find_gecko_profiles_ini(&spec.exe) {
                 let profiles = load_gecko_profiles_cached(&profiles_ini, None);
-                let matched = want_path
-                    .and_then(|wp| {
-                        let norm = normalize_path(wp);
-                        profiles.iter().find(|p| {
-                            normalize_path(&p.path.to_string_lossy()).eq_ignore_ascii_case(&norm)
-                        })
-                    })
-                    .or_else(|| {
-                        want_name.and_then(|wn| {
-                            profiles.iter().find(|p| p.name.eq_ignore_ascii_case(wn))
-                        })
-                    });
-                if let Some(meta) = matched {
+                if let Some(meta) = find_gecko_profile(&profiles, want_path, want_name) {
                     return Some(build_gecko_resolution(
                         &spec.exe,
                         &browser_name,
@@ -2055,32 +2001,11 @@ pub fn resolve_pinned_profile(entry: &str) -> Option<DockProfileResolution> {
             }
             let pname = want_name
                 .map(str::to_string)
-                .or_else(|| {
-                    want_path.map(|wp| {
-                        Path::new(wp)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(wp)
-                            .to_string()
-                    })
-                })
+                .or_else(|| want_path.map(path_label))
                 .unwrap_or_else(|| spec.profile_id.clone());
-            let badge = ProfileBadgeSpec {
-                kind: ProfileKind::Regular,
-                display_name: pname.clone(),
-                avatar_path: None,
-                avatar_mtime: 0,
-                color_rgba: deterministic_profile_color(&format!("gecko:{pname}")),
-            };
-            let tooltip_label = format_dock_label(&browser_name, &pname, true);
-            Some(DockProfileResolution {
-                spec,
-                browser_name,
-                profile_name: pname,
-                show_profile_identity: true,
-                badge,
-                tooltip_label,
-            })
+            let color = deterministic_profile_color(&format!("gecko:{pname}"));
+            let badge = plain_badge(ProfileKind::Regular, pname, color);
+            Some(make_resolution(spec, &browser_name, true, badge))
         }
     }
 }
@@ -2097,25 +2022,14 @@ pub fn pinned_profile_subtitle(entry: &str) -> Option<String> {
         BrowserEngine::Gecko => "Gecko Profile",
     };
     let name = match spec.kind {
-        ProfileKind::Guest => "Guest".to_string(),
-        ProfileKind::Private => {
-            if exe_stem_lower(&spec.exe) == "msedge" {
-                "InPrivate".to_string()
-            } else if spec.engine == BrowserEngine::Gecko {
-                "Private".to_string()
-            } else {
-                "Incognito".to_string()
-            }
+        ProfileKind::Guest | ProfileKind::Private => {
+            make_special_badge(spec.kind, spec.engine, &spec.exe).display_name
         }
         ProfileKind::Regular => {
             if let Some(n) = strip_prefix_ignore_ascii_case(&spec.profile_id, "name:") {
                 n.to_string()
             } else if let Some(p) = strip_prefix_ignore_ascii_case(&spec.profile_id, "path:") {
-                Path::new(p)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(p)
-                    .to_string()
+                path_label(p)
             } else {
                 spec.profile_id
             }
@@ -2128,8 +2042,6 @@ pub fn list_profiles_for_exe(entry: &str) -> Vec<DetectedProfile> {
     let Some(exe) = resolve_browser_exe_for_query(entry) else {
         return Vec::new();
     };
-    let browser_name = browser_name_for_exe(&exe);
-
     let explicit_udd = ProfilePinSpec::parse(entry).and_then(|s| s.user_data_dir);
     if let Some(user_data_dir) = find_chromium_user_data_dir(&exe, explicit_udd.as_deref(), None) {
         if let Some(store) = load_chromium_store_cached(&user_data_dir) {
@@ -2144,16 +2056,7 @@ pub fn list_profiles_for_exe(entry: &str) -> Vec<DetectedProfile> {
                         user_data_dir: explicit_udd.clone(),
                         kind: ProfileKind::Regular,
                     },
-                    browser_name: browser_name.clone(),
-                    profile_name: p.name.clone(),
-                    is_default: p.is_default,
-                    badge: ProfileBadgeSpec {
-                        kind: ProfileKind::Regular,
-                        display_name: p.name,
-                        avatar_path: p.avatar_path,
-                        avatar_mtime: p.avatar_mtime,
-                        color_rgba: p.color_rgba,
-                    },
+                    profile_name: p.name,
                 })
                 .collect();
         }
@@ -2171,16 +2074,7 @@ pub fn list_profiles_for_exe(entry: &str) -> Vec<DetectedProfile> {
                     user_data_dir: None,
                     kind: ProfileKind::Regular,
                 },
-                browser_name: browser_name.clone(),
-                profile_name: p.name.clone(),
-                is_default: p.is_default,
-                badge: ProfileBadgeSpec {
-                    kind: ProfileKind::Regular,
-                    display_name: p.name,
-                    avatar_path: None,
-                    avatar_mtime: 0,
-                    color_rgba: p.color_rgba,
-                },
+                profile_name: p.name,
             })
             .collect();
     }

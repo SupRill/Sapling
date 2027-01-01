@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{Interface, HRESULT, PCWSTR};
@@ -11,8 +11,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eRender, AudioSessionStateActive,
-    AudioSessionStateInactive, ERole, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDeviceEnumerator, MMDeviceEnumerator,
+    AudioSessionStateInactive, IAudioSessionControl2, IAudioSessionManager2,
+    IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_TABLE2,
@@ -22,7 +22,7 @@ use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -40,7 +40,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DROPFILES, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, MB_ICONASTERISK, MSGFLT_ALLOW, WM_DROPFILES,
+    IsWindowVisible, PostMessageW, MB_ICONASTERISK, MSGFLT_ALLOW, WM_DROPFILES,
 };
 
 const MIC_FLAG_AVAILABLE: u8 = 0x01;
@@ -199,7 +199,7 @@ pub fn toggle_mic_mute() -> MicState {
     })
 }
 
-// --- Live Vitals (CPU % & RAM, strictly on-demand) ---
+// --- Live Vitals (CPU, RAM, disks, network, uptime; strictly on-demand) ---
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct DiskDriveInfo {
@@ -377,7 +377,7 @@ fn read_net_sample(now_ms: u64) -> Option<NetSample> {
         return None;
     }
     let (mut hw_in, mut hw_out, mut hw_any) = (0u64, 0u64, false);
-    let (mut fb_in, mut fb_out, mut fb_any) = (0u64, 0u64, false);
+    let (mut fb_in, mut fb_out) = (0u64, 0u64);
     unsafe {
         let count = (*table).NumEntries as usize;
         let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
@@ -401,30 +401,16 @@ fn read_net_sample(now_ms: u64) -> Option<NetSample> {
             } else {
                 fb_in = fb_in.saturating_add(row.InOctets);
                 fb_out = fb_out.saturating_add(row.OutOctets);
-                fb_any = true;
             }
         }
         FreeMibTable(table as *const c_void);
     }
-    if hw_any {
-        Some(NetSample {
-            in_octets: hw_in,
-            out_octets: hw_out,
-            tick_ms: now_ms,
-        })
-    } else if fb_any {
-        Some(NetSample {
-            in_octets: fb_in,
-            out_octets: fb_out,
-            tick_ms: now_ms,
-        })
-    } else {
-        Some(NetSample {
-            in_octets: 0,
-            out_octets: 0,
-            tick_ms: now_ms,
-        })
-    }
+    let (in_octets, out_octets) = if hw_any { (hw_in, hw_out) } else { (fb_in, fb_out) };
+    Some(NetSample {
+        in_octets,
+        out_octets,
+        tick_ms: now_ms,
+    })
 }
 
 pub fn format_net_rate(bps: f32) -> String {
@@ -501,11 +487,7 @@ pub fn sample_vitals() -> VitalsSnapshot {
         state.disk_tick = state.disk_tick.wrapping_add(1);
         refresh
     };
-    let disk_sample = if refresh_disks {
-        Some(read_all_disks())
-    } else {
-        None
-    };
+    let disk_sample = refresh_disks.then(read_all_disks);
 
     let mut state = VITALS.lock().unwrap_or_else(|e| e.into_inner());
     let mut snap = state.cached;
@@ -612,12 +594,17 @@ fn process_image_path(pid: u32) -> Option<String> {
     }
 }
 
-fn find_active_capture_call_on_role(
-    enumerator: &IMMDeviceEnumerator,
-    role: ERole,
-) -> Option<(&'static str, String)> {
+fn device_id(device: &IMMDevice) -> Option<String> {
     unsafe {
-        let device = enumerator.GetDefaultAudioEndpoint(eCapture, role).ok()?;
+        let id = device.GetId().ok()?;
+        let out = id.to_string().ok();
+        CoTaskMemFree(Some(id.0 as *const c_void));
+        out
+    }
+}
+
+fn find_active_capture_call(device: &IMMDevice) -> Option<(&'static str, String)> {
+    unsafe {
         let mgr = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok()?;
         let sessions = mgr.GetSessionEnumerator().ok()?;
         let count = sessions.GetCount().ok()?;
@@ -645,6 +632,39 @@ fn find_active_capture_call_on_role(
     }
 }
 
+/// Private message: a check started by `request_call_check` is done.
+pub const WM_CALL_CHECKED: u32 = crate::msg::WM_APP_BASE + 200;
+
+static CALL_CHECK_BUSY: AtomicBool = AtomicBool::new(false);
+static CALL_CHECK: Mutex<Option<(&'static str, String)>> = Mutex::new(None);
+
+/// Looks for a call on a background thread, since asking the audio service can take many
+/// milliseconds, then posts `WM_CALL_CHECKED` to `hwnd`.
+pub fn request_call_check(hwnd: HWND) {
+    if CALL_CHECK_BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let raw = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new().name("call-check".into()).spawn(move || {
+        let found = detect_active_call();
+        if found.is_some() {
+            read_mic_state();
+        }
+        *CALL_CHECK.lock().unwrap_or_else(|e| e.into_inner()) = found;
+        CALL_CHECK_BUSY.store(false, Ordering::Release);
+        unsafe {
+            let _ = PostMessageW(HWND(raw as *mut c_void), WM_CALL_CHECKED, WPARAM(0), LPARAM(0));
+        }
+    });
+    if spawned.is_err() {
+        CALL_CHECK_BUSY.store(false, Ordering::Release);
+    }
+}
+
+pub fn take_call_check() -> Option<(&'static str, String)> {
+    CALL_CHECK.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 pub fn detect_active_call() -> Option<(&'static str, String)> {
     let com = ComGuard::init();
     if !com.ok {
@@ -652,8 +672,17 @@ pub fn detect_active_call() -> Option<(&'static str, String)> {
     }
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()? };
-    find_active_capture_call_on_role(&enumerator, eCommunications)
-        .or_else(|| find_active_capture_call_on_role(&enumerator, eConsole))
+    let endpoint = |role| unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, role).ok() };
+    let comms = endpoint(eCommunications);
+    if let Some(found) = comms.as_ref().and_then(find_active_capture_call) {
+        return Some(found);
+    }
+    // Usually both roles are one microphone, so don't list its sessions twice.
+    let console = endpoint(eConsole)?;
+    if comms.and_then(|d| device_id(&d)).is_some_and(|id| device_id(&console) == Some(id)) {
+        return None;
+    }
+    find_active_capture_call(&console)
 }
 
 struct FindCallWindowCtx<'a> {
@@ -839,10 +868,11 @@ impl QuickTimer {
 }
 
 pub fn format_countdown(ms: u64) -> String {
-    if ms == 0 {
-        return "0:00".to_string();
-    }
-    let total_secs = ms.saturating_add(999) / 1000;
+    format_hms(ms.saturating_add(999) / 1000)
+}
+
+/// Formats seconds as `m:ss`, or `h:mm:ss` from one hour up.
+pub fn format_hms(total_secs: u64) -> String {
     if total_secs >= 3600 {
         let h = total_secs / 3600;
         let m = (total_secs % 3600) / 60;
@@ -1083,6 +1113,11 @@ pub fn classify_desktop_player(exe_path: &str) -> Option<&'static str> {
     }
 }
 
+fn strip_suffix_ignore_case<'a>(t: &'a str, suf: &str) -> Option<&'a str> {
+    let (rest, tail) = t.split_at_checked(t.len().checked_sub(suf.len())?)?;
+    tail.eq_ignore_ascii_case(suf).then_some(rest)
+}
+
 pub fn clean_player_window_title(raw: &str, player: &str) -> Option<String> {
     let mut t = raw.trim();
     if t.is_empty() {
@@ -1098,14 +1133,13 @@ pub fn clean_player_window_title(raw: &str, player: &str) -> Option<String> {
         " - Windows Media Player",
     ];
     for suf in suffixes {
-        if t.len() >= suf.len() && t[t.len() - suf.len()..].eq_ignore_ascii_case(suf) {
-            t = t[..t.len() - suf.len()].trim();
+        if let Some(rest) = strip_suffix_ignore_case(t, suf) {
+            t = rest.trim();
             break;
         }
     }
-    let dyn_suf = format!(" - {player}");
-    if t.len() >= dyn_suf.len() && t[t.len() - dyn_suf.len()..].eq_ignore_ascii_case(&dyn_suf) {
-        t = t[..t.len() - dyn_suf.len()].trim();
+    if let Some(rest) = strip_suffix_ignore_case(t, &format!(" - {player}")) {
+        t = rest.trim();
     }
     let low = t.to_ascii_lowercase();
     if t.is_empty()
@@ -1351,6 +1385,12 @@ mod tests {
             Some("Episode_01.mkv".to_string())
         );
         assert_eq!(clean_player_window_title("VLC media player", "VLC"), None);
+        // Every byte length around the suffixes, so a cut lands inside a character.
+        for n in 1..12 {
+            let title = "日本語é".repeat(n);
+            assert_eq!(clean_player_window_title(&title, "VLC"), Some(title.clone()));
+            assert_eq!(clean_player_window_title(&format!("{title} - mpv"), "mpv"), Some(title));
+        }
         assert_eq!(clean_player_window_title("movie.mp4 - mpv", "mpv"), Some("movie.mp4".to_string()));
         assert_eq!(clean_player_window_title("mpv", "mpv"), None);
         assert_eq!(clean_player_window_title("   ", "VLC"), None);

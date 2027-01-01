@@ -53,9 +53,11 @@ use crate::msg::{
 use crate::tray::TrayIcon;
 use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -75,13 +77,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const PBT_APMSUSPEND: usize = 4;
 const PBT_APMRESUMESUSPEND: usize = 7;
+const PBT_APMPOWERSTATUSCHANGE: usize = 10;
 const PBT_APMRESUMEAUTOMATIC: usize = 18;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
+/// Stored in `DEMO_MODE` by number; `TIMER_DEMO` matches on those numbers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DemoMode {
-    None,
+    None = 0,
     About,
     Spotlight,
     Switcher,
@@ -92,10 +96,10 @@ enum DemoMode {
     Notch,
 }
 
-static DEMO_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static DEMO_MODE: AtomicU8 = AtomicU8::new(0);
 
 pub fn is_demo_mode() -> bool {
-    DEMO_MODE.load(std::sync::atomic::Ordering::Acquire) != 0
+    DEMO_MODE.load(Ordering::Acquire) != 0
 }
 
 struct CoreState {
@@ -106,6 +110,10 @@ struct CoreState {
 
 thread_local! {
     static CORE: RefCell<Option<CoreState>> = const { RefCell::new(None) };
+}
+
+fn core_cfg() -> Option<Config> {
+    CORE.with(|c| c.borrow().as_ref().map(|s| s.cfg.clone()))
 }
 
 pub(crate) fn init_logging() {
@@ -123,7 +131,6 @@ pub(crate) fn init_logging() {
 }
 
 fn wait_for_pid_exit(pid: u32) {
-    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
     unsafe {
         if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
@@ -133,7 +140,18 @@ fn wait_for_pid_exit(pid: u32) {
     }
 }
 
+/// Gives unused memory back once things have been quiet for a while. Trimming right away made the
+/// next click slow, since every page had to come back in.
 pub fn trim_working_set() {
+    let core = CORE.with(|c| c.try_borrow().ok()?.as_ref().map(|s| s.hwnd));
+    if let Some(hwnd) = core {
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_TRIM_MEMORY, 10_000, None);
+        }
+    }
+}
+
+fn trim_working_set_now() {
     unsafe {
         let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(
             windows::Win32::System::Threading::GetCurrentProcess(),
@@ -203,10 +221,6 @@ fn main() {
             run_shell(DemoMode::None);
         }
         Some("--demo") => {
-            if args.get(2).map(|s| s.as_str()) == Some("launcher") {
-                launcher_ui::run();
-                return;
-            }
             let demo = match args.get(2).map(|s| s.as_str()) {
                 Some("about") => DemoMode::About,
                 Some("spotlight") => DemoMode::Spotlight,
@@ -223,13 +237,6 @@ fn main() {
             };
             run_shell(demo);
         }
-        None | Some("--launcher") | Some("--settings") => {
-            if check_update_flag {
-                launcher_ui::run_check_update();
-            } else {
-                launcher_ui::run();
-            }
-        }
         _ => {
             if check_update_flag {
                 launcher_ui::run_check_update();
@@ -240,21 +247,19 @@ fn main() {
     }
 }
 
+fn release_instance(mutex: windows::core::Result<HANDLE>, com_ok: bool) {
+    unsafe {
+        if let Ok(h) = mutex {
+            let _ = CloseHandle(h);
+        }
+        if com_ok {
+            CoUninitialize();
+        }
+    }
+}
+
 fn run_shell(demo: DemoMode) {
-    DEMO_MODE.store(
-        match demo {
-            DemoMode::None => 0,
-            DemoMode::About => 1,
-            DemoMode::Spotlight => 2,
-            DemoMode::Switcher => 3,
-            DemoMode::ControlCenter => 4,
-            DemoMode::Wifi => 5,
-            DemoMode::Calendar => 6,
-            DemoMode::Battery => 7,
-            DemoMode::Notch => 8,
-        },
-        Ordering::Release,
-    );
+    DEMO_MODE.store(demo as u8, Ordering::Release);
 
     init_logging();
     log::info!("Sapling starting");
@@ -271,16 +276,11 @@ fn run_shell(demo: DemoMode) {
     let mutex_handle = unsafe { CreateMutexW(None, false, w!("Local\\Sapling.Instance")) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         log::warn!("Another Sapling instance is already running; exiting");
-        unsafe {
-            if let Ok(h) = mutex_handle {
-                let _ = windows::Win32::Foundation::CloseHandle(h);
-            }
-            if com_ok {
-                CoUninitialize();
-            }
-        }
+        release_instance(mutex_handle, com_ok);
         return;
     }
+
+    let first_rebuild = tracker::start_first_rebuild();
 
     if runtime::load().dirty {
         log::warn!("Found dirty runtime.json at startup; restoring taskbar first");
@@ -295,14 +295,7 @@ fn run_shell(demo: DemoMode) {
         Ok(h) => h,
         Err(e) => {
             log::error!("Failed to create core window: {e}");
-            unsafe {
-                if let Ok(h) = mutex_handle {
-                    let _ = windows::Win32::Foundation::CloseHandle(h);
-                }
-                if com_ok {
-                    CoUninitialize();
-                }
-            }
+            release_instance(mutex_handle, com_ok);
             return;
         }
     };
@@ -343,19 +336,25 @@ fn run_shell(demo: DemoMode) {
         taskbar::hide();
     }
 
-    sysctrl::init(core_hwnd);
-    notch_lyrics::init(core_hwnd);
-    notifications::init(core_hwnd);
     sysctrl::set_media_preferences(
         cfg.notch.preferred_player.clone(),
         cfg.notch.include_other_players,
     );
+    sysctrl::init(core_hwnd);
+    notch_lyrics::init(core_hwnd);
+    notifications::init(core_hwnd);
 
-    if let Err(e) = dock::init(&cfg) {
-        log::error!("Failed to initialize dock: {e}");
-    }
+    // The menu bar does not need the list of open apps, so it goes first.
     if let Err(e) = menubar::init(&cfg, core_hwnd) {
         log::error!("Failed to initialize menu bar: {e}");
+    }
+    if first_rebuild.map_or(true, |t| t.join().is_err()) {
+        tracker::rebuild();
+    }
+    // The dock may reserve space where the taskbar was.
+    taskbar::wait_until_hidden();
+    if let Err(e) = dock::init(&cfg) {
+        log::error!("Failed to initialize dock: {e}");
     }
     if let Err(e) = notch::init(&cfg, core_hwnd) {
         log::error!("Failed to initialize notch: {e}");
@@ -427,14 +426,7 @@ fn run_shell(demo: DemoMode) {
     });
     taskbar::emergency_restore();
 
-    unsafe {
-        if let Ok(h) = mutex_handle {
-            let _ = windows::Win32::Foundation::CloseHandle(h);
-        }
-        if com_ok {
-            CoUninitialize();
-        }
-    }
+    release_instance(mutex_handle, com_ok);
     log::info!("Sapling exited cleanly");
 }
 
@@ -466,12 +458,6 @@ fn create_core_window() -> Result<HWND, String> {
         )
         .map_err(|e| format!("CreateWindowExW core failed: {e}"))
     }
-}
-
-enum CoreAction {
-    None,
-    ShowTrayMenu,
-    ApplyConfig(Config),
 }
 
 unsafe extern "system" fn core_wndproc(
@@ -515,7 +501,10 @@ unsafe extern "system" fn core_wndproc(
                     }
                 }
                 TIMER_TASKBAR_GUARD => {
-                    if taskbar::is_hide_enabled() && !taskbar::is_start_or_search_foreground() {
+                    if taskbar::is_hide_enabled()
+                        && taskbar::is_taskbar_visible()
+                        && !taskbar::is_start_or_search_foreground()
+                    {
                         taskbar::rehide_only();
                     }
                     sync_fullscreen_zorder();
@@ -536,8 +525,7 @@ unsafe extern "system" fn core_wndproc(
                     let _ = KillTimer(hwnd, TIMER_DEMO);
                     match DEMO_MODE.load(Ordering::Acquire) {
                         1 => {
-                            let cfg = CORE.with(|c| c.borrow().as_ref().map(|s| s.cfg.clone()));
-                            if let Some(cfg) = cfg {
+                            if let Some(cfg) = core_cfg() {
                                 about::show(&cfg, false);
                             }
                         }
@@ -555,10 +543,11 @@ unsafe extern "system" fn core_wndproc(
                     let _ = KillTimer(hwnd, TIMER_NOTCH_VOL_HUD);
                     let (vol, muted, _) = sysctrl::read_volume();
                     notch::trigger_hud_volume(vol, muted);
+                    menubar::on_sysctrl_updated();
                 }
                 TIMER_TRIM_MEMORY => {
                     let _ = KillTimer(hwnd, TIMER_TRIM_MEMORY);
-                    trim_working_set();
+                    trim_working_set_now();
                 }
                 TIMER_UPDATE_CHECK => {
                     let _ = SetTimer(hwnd, TIMER_UPDATE_CHECK, 3_600_000, None);
@@ -586,23 +575,13 @@ unsafe extern "system" fn core_wndproc(
             if ev == WM_LBUTTONUP {
                 launcher_ui::open_or_focus_launcher();
             } else if ev == WM_RBUTTONUP {
-                let action = CORE.with(|c| {
+                CORE.with(|c| {
                     if let Ok(guard) = c.try_borrow() {
-                        if guard.is_some() {
-                            return CoreAction::ShowTrayMenu;
+                        if let Some(s) = guard.as_ref() {
+                            s.tray.handle_menu();
                         }
                     }
-                    CoreAction::None
                 });
-                if matches!(action, CoreAction::ShowTrayMenu) {
-                    CORE.with(|c| {
-                        if let Ok(guard) = c.try_borrow() {
-                            if let Some(s) = guard.as_ref() {
-                                s.tray.handle_menu();
-                            }
-                        }
-                    });
-                }
             }
             LRESULT(0)
         }
@@ -663,6 +642,7 @@ unsafe extern "system" fn core_wndproc(
         }
         WM_POWERBROADCAST => {
             match wparam.0 {
+                PBT_APMPOWERSTATUSCHANGE => sysctrl::request_battery_refresh(),
                 PBT_APMSUSPEND => plugins::set_paused(true),
                 PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
                     plugins::set_paused(tracker::is_primary_monitor_fullscreen());
@@ -672,15 +652,13 @@ unsafe extern "system" fn core_wndproc(
             LRESULT(1)
         }
         WM_APP_SHOW_ABOUT => {
-            let cfg = CORE.with(|c| c.borrow().as_ref().map(|s| s.cfg.clone()));
-            if let Some(cfg) = cfg {
+            if let Some(cfg) = core_cfg() {
                 about::show(&cfg, true);
             }
             LRESULT(0)
         }
         WM_APP_SHOW_ABOUT_SAPLING => {
-            let cfg = CORE.with(|c| c.borrow().as_ref().map(|s| s.cfg.clone()));
-            if let Some(cfg) = cfg {
+            if let Some(cfg) = core_cfg() {
                 about::show_sapling(&cfg, true);
             }
             LRESULT(0)
@@ -748,8 +726,7 @@ unsafe extern "system" fn core_wndproc(
                 let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
                 if s == "ImmersiveColorSet" {
                     log::info!("Theme setting changed");
-                    let cfg = CORE.with(|c| c.borrow().as_ref().map(|st| st.cfg.clone()));
-                    if let Some(cfg) = cfg {
+                    if let Some(cfg) = core_cfg() {
                         theme::apply_win32_menu_theme(&cfg.theme);
                         about::on_theme_changed(&cfg);
                         spotlight::on_theme_changed(&cfg);
@@ -766,8 +743,7 @@ unsafe extern "system" fn core_wndproc(
         WM_DISPLAYCHANGE => {
             menubar::on_display_changed();
             notch::on_display_changed();
-            let cfg = CORE.with(|c| c.borrow().as_ref().map(|st| st.cfg.clone()));
-            if let Some(cfg) = cfg {
+            if let Some(cfg) = core_cfg() {
                 dock::apply_config(&cfg);
             }
             LRESULT(0)
@@ -798,63 +774,55 @@ unsafe extern "system" fn core_wndproc(
     }
 }
 
-fn apply_new_config(new_cfg: Config) {
-    let action = CORE.with(|c| {
-        let Ok(mut guard) = c.try_borrow_mut() else {
-            return CoreAction::None;
-        };
-        let Some(state) = guard.as_mut() else {
-            return CoreAction::None;
-        };
-        state.cfg = new_cfg.clone();
-        if new_cfg.hide_taskbar {
+fn apply_new_config(cfg: Config) {
+    let hwnd = CORE.with(|c| {
+        let mut guard = c.try_borrow_mut().ok()?;
+        let state = guard.as_mut()?;
+        state.cfg = cfg.clone();
+        if cfg.hide_taskbar {
             state.tray.remove();
         } else {
             state.tray.show();
         }
-        CoreAction::ApplyConfig(new_cfg)
+        Some(state.hwnd)
     });
+    let Some(h) = hwnd else {
+        return;
+    };
 
-    if let CoreAction::ApplyConfig(cfg) = action {
-        let core_hwnd = CORE.with(|c| c.borrow().as_ref().map(|s| s.hwnd));
-        if cfg.hide_taskbar {
+    if cfg.hide_taskbar {
+        if !taskbar::is_hide_enabled() {
             taskbar::hide();
-            if let Some(h) = core_hwnd {
-                unsafe {
-                    let _ = SetTimer(h, TIMER_TASKBAR_GUARD, 500, None);
-                }
-            }
-        } else {
-            if let Some(h) = core_hwnd {
-                unsafe {
-                    let _ = KillTimer(h, TIMER_TASKBAR_GUARD);
-                }
-            }
-            taskbar::restore_taskbar_only();
         }
-        theme::apply_win32_menu_theme(&cfg.theme);
-        sysctrl::set_media_preferences(
-            cfg.notch.preferred_player.clone(),
-            cfg.notch.include_other_players,
-        );
-        dock::apply_config(&cfg);
-        hooks::apply_config(&cfg);
-        plugins::on_config_changed(&cfg);
-        about::on_theme_changed(&cfg);
-        spotlight::on_theme_changed(&cfg);
-        flyout::on_theme_changed(&cfg);
-        switcher::on_theme_changed(&cfg);
-        if let Some(h) = core_hwnd {
-            menubar::apply_config(&cfg, h);
-            notch::apply_config(&cfg, h);
-            if !is_demo_mode() {
-                unsafe {
-                    if updater::ENABLED && cfg.updates.auto_check {
-                        let _ = SetTimer(h, TIMER_UPDATE_CHECK, 3_600_000, None);
-                    } else {
-                        let _ = KillTimer(h, TIMER_UPDATE_CHECK);
-                    }
-                }
+        unsafe {
+            let _ = SetTimer(h, TIMER_TASKBAR_GUARD, 500, None);
+        }
+    } else {
+        unsafe {
+            let _ = KillTimer(h, TIMER_TASKBAR_GUARD);
+        }
+        taskbar::restore_taskbar_only();
+    }
+    theme::apply_win32_menu_theme(&cfg.theme);
+    sysctrl::set_media_preferences(
+        cfg.notch.preferred_player.clone(),
+        cfg.notch.include_other_players,
+    );
+    dock::apply_config(&cfg);
+    hooks::apply_config(&cfg);
+    plugins::on_config_changed(&cfg);
+    about::on_theme_changed(&cfg);
+    spotlight::on_theme_changed(&cfg);
+    flyout::on_theme_changed(&cfg);
+    switcher::on_theme_changed(&cfg);
+    menubar::apply_config(&cfg, h);
+    notch::apply_config(&cfg, h);
+    if !is_demo_mode() {
+        unsafe {
+            if updater::ENABLED && cfg.updates.auto_check {
+                let _ = SetTimer(h, TIMER_UPDATE_CHECK, 3_600_000, None);
+            } else {
+                let _ = KillTimer(h, TIMER_UPDATE_CHECK);
             }
         }
     }

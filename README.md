@@ -186,7 +186,7 @@ Use `"mode": "poll"` with a `"command"` to run a program that prints the same JS
 
 <br>
 
-Song title and artist go to [lrclib.net](https://lrclib.net) to find lyrics, only while lyrics are switched on and in use. Browser video titles are filtered out where Sapling can recognise them. Web searches open in your browser when you ask for one. Automatic updates are off. Plugins you add can do their own networking.
+Song title and artist go to [lrclib.net](https://lrclib.net) to find lyrics, only while lyrics are switched on and in use. Browser video titles are filtered out where Sapling can recognise them. Web searches open in your browser when you ask for one. Sapling checks GitHub for new versions; you can turn that off in the launcher under System, and it installs updates by itself only if you switch that on. Plugins you add can do their own networking.
 
 </details>
 

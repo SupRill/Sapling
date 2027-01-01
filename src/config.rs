@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 static LAST_KNOWN_MTIME: Mutex<Option<SystemTime>> = Mutex::new(None);
+/// The settings this process last read or saved, used while config.json is unreadable.
+static LAST_GOOD: Mutex<Option<Config>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -19,14 +21,8 @@ pub struct Config {
     pub hot_corners: HotCornersConfig,
     pub quick_look: QuickLookConfig,
     pub hide_taskbar: bool,
-    #[serde(default)]
     pub updates: UpdatesConfig,
-    #[serde(default)]
     pub notch: NotchConfig,
-}
-
-fn default_notch_width() -> i32 {
-    188
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -41,35 +37,20 @@ pub enum NotchIdleStyle {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct NotchConfig {
-    #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default)]
     pub idle_style: NotchIdleStyle,
-    #[serde(default = "default_notch_width")]
     pub width: i32,          // DIPs, default 188, valid 130..=320
-    #[serde(default)]
     pub height: i32,         // DIPs, 0 = match menu_bar.height (min 26), else 24..=48
-    #[serde(default = "default_true")]
     pub expand_on_hover: bool,
-    #[serde(default = "default_true")]
     pub show_media: bool,
-    #[serde(default = "default_true")]
     pub show_hud: bool,
-    #[serde(default = "default_true")]
     pub album_accent: bool,
-    #[serde(default)]
     pub accent_color: String, // optional "#RRGGBB", empty = auto/album
-    #[serde(default = "default_true")]
     pub show_lyrics: bool,
-    #[serde(default)]
     pub preferred_player: String,
-    #[serde(default = "default_true")]
     pub include_other_players: bool,
-    #[serde(default)]
     pub wallpaper_dir: String,
-    #[serde(default)]
     pub pinned_plugin_id: String,
-    #[serde(default)]
     pub lyrics_drawer_height: i32, // DIPs, 0 = default (114)
 }
 
@@ -78,7 +59,7 @@ impl Default for NotchConfig {
         Self {
             enabled: true,
             idle_style: NotchIdleStyle::Notch,
-            width: default_notch_width(),
+            width: 188,
             height: 0,
             expand_on_hover: true,
             show_media: true,
@@ -98,9 +79,7 @@ impl Default for NotchConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UpdatesConfig {
-    #[serde(default = "default_true")]
     pub auto_check: bool,
-    #[serde(default)]
     pub auto_install: bool,
 }
 
@@ -112,7 +91,6 @@ pub struct DockConfig {
     pub auto_hide: bool,
     pub genie: bool,
     pub pinned: Vec<String>,
-    #[serde(default)]
     pub custom_icons: HashMap<String, String>,
     pub show_recents: bool,
     pub downloads_stack: bool,
@@ -142,7 +120,6 @@ pub struct TrayAppRule {
     pub visibility: TrayVisibility,
     pub icon_style: TrayIconStyle,
     pub custom_icon: Option<String>,
-    #[serde(default = "default_true")]
     pub custom_icon_template: bool,
     pub label: Option<String>,
 }
@@ -165,30 +142,16 @@ pub struct MenuBarConfig {
     pub enabled: bool,
     pub height: i32,
     pub clock_format: String,
-    #[serde(default = "default_true")]
     pub transparent: bool,
-    #[serde(default)]
     pub show_bluetooth: bool,
-    #[serde(default)]
     pub show_volume: bool,
-    #[serde(default = "default_true")]
     pub show_wifi: bool,
-    #[serde(default = "default_true")]
     pub show_battery: bool,
-    #[serde(default = "default_true")]
     pub show_song: bool,
-    #[serde(default)]
     pub tray_rules: HashMap<String, TrayAppRule>,
-    #[serde(default)]
     pub pinned_tray_order: Vec<String>,
-    #[serde(default = "default_true")]
     pub plugins_enabled: bool,
-    #[serde(default)]
     pub disabled_plugins: Vec<String>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -472,6 +435,70 @@ fn sanitize(cfg: &mut Config) {
     };
 }
 
+fn remember_mtime(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        if let Ok(mtime) = meta.modified() {
+            if let Ok(mut guard) = LAST_KNOWN_MTIME.lock() {
+                *guard = Some(mtime);
+            }
+        }
+    }
+}
+
+fn parse(text: &str) -> Result<Config, String> {
+    let mut cfg: Config = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    sanitize(&mut cfg);
+    Ok(cfg)
+}
+
+/// Tries a few times, since another program may be halfway through writing the file.
+fn read_config(path: &Path) -> Result<Config, String> {
+    let mut last = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        match fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| parse(&t)) {
+            Ok(cfg) => return Ok(cfg),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// Copies a config.json we cannot read to config.json.bak before it is overwritten.
+fn keep_unreadable(path: &Path) -> Result<(), String> {
+    match fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(bytes)
+            if bytes.trim_ascii().is_empty()
+                || serde_json::from_slice::<Config>(&bytes).is_ok() =>
+        {
+            return Ok(())
+        }
+        _ => {}
+    }
+    let bak = path.with_file_name("config.json.bak");
+    fs::copy(path, &bak).map_err(|e| format!("could not back up config.json: {e}"))?;
+    log::warn!("Kept the unreadable config.json as {}", bak.display());
+    Ok(())
+}
+
+fn remember_good(cfg: &Config) {
+    if let Ok(mut g) = LAST_GOOD.lock() {
+        *g = Some(cfg.clone());
+    }
+}
+
+/// `read`, or the settings already in use, or the defaults.
+fn or_running(read: Result<Config, String>, running: Option<Config>) -> Config {
+    read.unwrap_or_else(|e| {
+        let used = if running.is_some() { "the current settings" } else { "defaults" };
+        log::warn!("Cannot use config.json ({e}); using {used}");
+        running.unwrap_or_default()
+    })
+}
+
 pub fn load_or_create() -> Config {
     let path = config_path();
     if let Some(parent) = path.parent() {
@@ -481,7 +508,7 @@ pub fn load_or_create() -> Config {
     if !path.exists() {
         let cfg = fs::read_to_string(app_data_dir().join("settings.json"))
             .ok()
-            .and_then(|t| config_from_old_settings(&t, |p| std::path::Path::new(p).exists()))
+            .and_then(|t| config_from_old_settings(&t, |p| Path::new(p).exists()))
             .unwrap_or_default();
         if let Err(e) = save(&cfg) {
             log::warn!("Failed to write default config: {e}");
@@ -489,29 +516,12 @@ pub fn load_or_create() -> Config {
         return cfg;
     }
 
-    let mut cfg = match fs::read_to_string(&path) {
-        Ok(text) => match serde_json::from_str::<Config>(&text) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                log::warn!("Invalid config.json ({e}); using defaults");
-                Config::default()
-            }
-        },
-        Err(e) => {
-            log::warn!("Failed to read config.json ({e}); using defaults");
-            Config::default()
-        }
-    };
-    sanitize(&mut cfg);
-
-    if let Ok(meta) = fs::metadata(&path) {
-        if let Ok(mtime) = meta.modified() {
-            if let Ok(mut guard) = LAST_KNOWN_MTIME.lock() {
-                *guard = Some(mtime);
-            }
-        }
+    let read = read_config(&path);
+    if let Ok(cfg) = &read {
+        remember_good(cfg);
     }
-    cfg
+    remember_mtime(&path);
+    or_running(read, LAST_GOOD.lock().ok().and_then(|g| g.clone()))
 }
 
 pub fn save(cfg: &Config) -> Result<(), String> {
@@ -519,6 +529,7 @@ pub fn save(cfg: &Config) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    keep_unreadable(&path)?;
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     let tmp_path = path.with_file_name(format!("config.json.{}.tmp", std::process::id()));
     if let Err(e) = fs::write(&tmp_path, json) {
@@ -529,13 +540,8 @@ pub fn save(cfg: &Config) -> Result<(), String> {
         let _ = fs::remove_file(&tmp_path);
         return Err(e.to_string());
     }
-    if let Ok(meta) = fs::metadata(&path) {
-        if let Ok(mtime) = meta.modified() {
-            if let Ok(mut guard) = LAST_KNOWN_MTIME.lock() {
-                *guard = Some(mtime);
-            }
-        }
-    }
+    remember_mtime(&path);
+    remember_good(cfg);
     Ok(())
 }
 
@@ -560,9 +566,9 @@ pub fn poll_reload() -> Option<Config> {
     }
 
     let text = fs::read_to_string(&path).ok()?;
-    match serde_json::from_str::<Config>(&text) {
-        Ok(mut cfg) => {
-            sanitize(&mut cfg);
+    match parse(&text) {
+        Ok(cfg) => {
+            remember_good(&cfg);
             if let Ok(mut guard) = LAST_KNOWN_MTIME.lock() {
                 *guard = Some(mtime);
             }
@@ -578,6 +584,29 @@ pub fn poll_reload() -> Option<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_config_is_kept_and_running_settings_stay() {
+        let dir = std::env::temp_dir().join(format!("sapling-config-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (path, bak) = (dir.join("config.json"), dir.join("config.json.bak"));
+
+        keep_unreadable(&path).unwrap();
+        fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(read_config(&path).unwrap().theme, "dark");
+        keep_unreadable(&path).unwrap();
+        assert!(!bak.exists());
+
+        let broken = r#"{"theme":"dark","dock":{"#;
+        fs::write(&path, broken).unwrap();
+        keep_unreadable(&path).unwrap();
+        assert_eq!(fs::read_to_string(&bak).unwrap(), broken);
+
+        let running = Config { theme: "mine".into(), ..Default::default() };
+        assert_eq!(or_running(read_config(&path), Some(running)).theme, "mine");
+        assert_eq!(or_running(read_config(&path), None).theme, Config::default().theme);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn old_settings_carry_over_existing_pins_and_auto_hide() {

@@ -11,8 +11,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, PostMessageW,
-    SetForegroundWindow, TrackPopupMenuEx, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
+    SetForegroundWindow, TrackPopupMenuEx, HMENU, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_NULL,
 };
 
 const CMD_EDIT_CONFIG: usize = 1001;
@@ -97,19 +97,9 @@ impl TrayIcon {
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenuEx(
-                hmenu,
-                (TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
-                pt.x,
-                pt.y,
-                self.hwnd,
-                None,
-            );
-            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(hmenu);
+            let cmd = run_popup_menu(hmenu, self.hwnd, pt.x, pt.y);
 
-            match cmd.0 as usize {
+            match cmd {
                 CMD_OPEN_LAUNCHER => crate::launcher_ui::open_or_focus_launcher(),
                 CMD_ABOUT_SAPLING => {
                     let _ = PostMessageW(self.hwnd, WM_APP_SHOW_ABOUT_SAPLING, WPARAM(0), LPARAM(0));
@@ -132,6 +122,22 @@ impl Drop for TrayIcon {
     fn drop(&mut self) {
         self.remove();
     }
+}
+
+/// Shows `hmenu` at a screen position, destroys it, and returns the chosen command (0 for none).
+pub unsafe fn run_popup_menu(hmenu: HMENU, hwnd: HWND, x: i32, y: i32) -> usize {
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenuEx(
+        hmenu,
+        (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
+        x,
+        y,
+        hwnd,
+        None,
+    );
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+    let _ = DestroyMenu(hmenu);
+    cmd.0 as usize
 }
 
 pub fn open_config_in_editor() {

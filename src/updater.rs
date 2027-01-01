@@ -33,8 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Off until Sapling has a release page of its own. Never point these at Canopy: its update would replace Sapling.
-pub const ENABLED: bool = false;
+/// Never point these at Canopy: its update would replace Sapling.
+pub const ENABLED: bool = true;
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/SupRill/Sapling/releases/latest";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/SupRill/Sapling/releases";
 
@@ -519,23 +519,19 @@ fn download_and_apply_blocking(
 
     let my_pid = std::process::id().to_string();
     let mut spawn_ok = true;
-    if was_shell_running {
-        if let Err(e) = Command::new(&exe_path)
-            .args(["--shell", "--wait-pid", &my_pid])
-            .creation_flags((CREATE_NO_WINDOW | DETACHED_PROCESS).0)
-            .spawn()
-        {
-            log::error!("Failed to relaunch updated Sapling shell: {e}");
-            spawn_ok = false;
+    for (wanted, flag, what) in [
+        (was_shell_running, "--shell", "shell"),
+        (relaunch_launcher, "--launcher", "launcher"),
+    ] {
+        if !wanted {
+            continue;
         }
-    }
-    if relaunch_launcher {
         if let Err(e) = Command::new(&exe_path)
-            .args(["--launcher", "--wait-pid", &my_pid])
+            .args([flag, "--wait-pid", &my_pid])
             .creation_flags((CREATE_NO_WINDOW | DETACHED_PROCESS).0)
             .spawn()
         {
-            log::error!("Failed to relaunch updated Sapling launcher: {e}");
+            log::error!("Failed to relaunch updated Sapling {what}: {e}");
             spawn_ok = false;
         }
     }
@@ -606,7 +602,7 @@ fn update_uninstall_display_version(version: &str) {
         {
             return;
         }
-        let wide: Vec<u16> = OsStr::new(version).encode_wide().chain(Some(0)).collect();
+        let wide = to_wide_z(version);
         let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
         let _ = RegSetValueExW(hkey, w!("DisplayVersion"), 0, REG_SZ, Some(bytes));
         let _ = RegCloseKey(hkey);

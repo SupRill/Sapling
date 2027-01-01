@@ -42,6 +42,9 @@ pub const TIMER_TRIM_MEMORY: usize = 9;
 
 pub const HOTKEY_EMERGENCY_QUIT: i32 = 1;
 
+/// Missing from the enabled `windows` crate features.
+pub const WM_MOUSELEAVE: u32 = 0x02A3;
+
 pub const TRAY_ICON_ID: u32 = 1;
 pub const APP_ICON_RES_ID: u16 = 1;
 

@@ -1,4 +1,3 @@
-use crate::config;
 use crate::msg::{
     WM_APP_QUIT, WM_APP_RELOAD_CONFIG, WM_APP_SHOW_ABOUT, WM_APP_SHOW_ABOUT_SAPLING,
     WM_APP_SHOW_FORCE_QUIT,
@@ -19,9 +18,8 @@ use windows::Win32::System::Shutdown::{
 };
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, MessageBoxW, PostMessageW, SetForegroundWindow,
-    TrackPopupMenuEx, IDOK, MB_ICONQUESTION, MB_OKCANCEL, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_NULL,
+    AppendMenuW, CreatePopupMenu, MessageBoxW, PostMessageW, IDOK, MB_ICONQUESTION, MB_OKCANCEL,
+    MF_POPUP, MF_SEPARATOR, MF_STRING,
 };
 
 const CMD_ABOUT: usize = 3001;
@@ -105,19 +103,7 @@ pub fn show(menu_hwnd: HWND, screen_x: i32, screen_y: i32, core_hwnd: HWND) {
             let _ = AppendMenuW(hmenu, MF_POPUP, sub_ms.0 as usize, w!("Sapling"));
         }
 
-        let _ = SetForegroundWindow(menu_hwnd);
-        let cmd = TrackPopupMenuEx(
-            hmenu,
-            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
-            screen_x,
-            screen_y,
-            menu_hwnd,
-            None,
-        );
-        let _ = PostMessageW(menu_hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(hmenu);
-
-        let id = cmd.0 as usize;
+        let id = tray::run_popup_menu(hmenu, menu_hwnd, screen_x, screen_y);
         if id == 0 {
             return;
         }
@@ -234,14 +220,10 @@ fn collect_recent_items() -> Vec<(String, PathBuf)> {
         items.push((mtime, label, path));
     }
 
-    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.sort_by_key(|item| std::cmp::Reverse(item.0));
     items.truncate(10);
     items
         .into_iter()
         .map(|(_, label, path)| (label, path))
         .collect()
 }
-
-const _: fn() = || {
-    let _ = config::config_path;
-};

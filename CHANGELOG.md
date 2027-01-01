@@ -2,6 +2,12 @@
 
 Sapling 1.0.0 is a fork of Canopy 0.5.5. Entries below 1.0.0 are Canopy's own.
 
+## [1.0.1] - Unreleased
+
+### Added
+
+- Check for and install updates from the launcher, under System.
+
 ## [1.0.0] - 2026-12-31
 
 - Dock: icons bounce while an app starts, running apps keep their place, and magnification follows the mouse without lag.

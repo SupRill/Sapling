@@ -11,15 +11,18 @@ use crate::taskbar;
 use crate::theme::{self, Palette};
 use crate::tracker::{self, AppGroup};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::rc::Rc;
+use std::sync::Mutex;
 use tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint, Transform};
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{
-    CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -31,7 +34,13 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const TIMER_AUTOHIDE_POLL: usize = 51;
 const TIMER_HOVER_GAP: usize = 52;
+/// Posted to the dock by the loader thread once `LOADED` has something for it.
+const WM_DOCK_LOADED: u32 = 0x0400; // WM_USER
 const AUTOHIDE_POLL_MS: u32 = 60;
+/// Used while the dock is hidden and the mouse has been resting away from the bottom edge.
+const AUTOHIDE_REST_POLL_MS: u32 = 200;
+const AUTOHIDE_REST_AFTER_MS: u64 = 2000;
+const MAX_DOCK_ICONS: usize = 64;
 const HOVER_GAP_POLL_MS: u32 = 30;
 const AUTOHIDE_HIDE_DELAY_MS: u64 = 320;
 const BOUNCE_HOP_SECS: f32 = 0.6;
@@ -58,8 +67,7 @@ struct DockItem {
     pinned_index: Option<usize>,
     pinned_path: Option<String>,
     label: String,
-    icon_path: String,
-    custom_icon: Option<String>,
+    icon: IconJob,
     profile: Option<DockProfileResolution>,
     running: Option<AppGroup>,
     is_divider_before: bool,
@@ -70,6 +78,32 @@ struct DockItem {
     last_screen_cx: Option<f32>,
     hit_rect: [f32; 4], // x, y, w, h in pixmap coords
 }
+
+/// What the loader thread needs to load one dock icon.
+#[derive(Clone)]
+struct IconJob {
+    key: String,
+    path: String,
+    label: String,
+    custom: Option<String>,
+    /// Browser profile to draw as a badge, with the custom icon of the browser itself.
+    profile: Option<(DockProfileResolution, Option<String>)>,
+    fallback_exe: String,
+}
+
+struct DockIcon {
+    full: Rc<Pixmap>,
+    /// `full` scaled to the resting icon size.
+    base: Option<Rc<Pixmap>>,
+}
+
+enum Loaded {
+    /// Lowercase shortcut path and its lowercase target.
+    Lnk(String, String),
+    Icon(String, Pixmap),
+}
+
+static LOADED: Mutex<Vec<Loaded>> = Mutex::new(Vec::new());
 
 #[derive(Clone)]
 struct PressState {
@@ -86,10 +120,7 @@ struct DragState {
     source_pinned_idx: Option<usize>,
     source_running_key: Option<String>,
     pin_entry: String,
-    label: String,
-    icon_path: String,
-    custom_icon: Option<String>,
-    profile: Option<DockProfileResolution>,
+    icon_key: String,
     grab_offset_x: f32,
     grab_offset_y: f32,
     cur_sx: i32,
@@ -137,12 +168,20 @@ struct DockState {
     needs_render: bool,
     suppress_next_rbuttonup: bool,
     lnk_cache: HashMap<String, String>,
+    icons: HashMap<String, DockIcon>,
+    /// Icons the loader thread is working on.
+    loading: HashSet<String>,
+    /// Counts loads, so a reloaded icon does not get the scaled copy of the old one.
+    icon_gen: u32,
     fullscreen_lowered: bool,
     appbar_registered: bool,
     auto_hide_progress: f32, // 0.0 = visible, 1.0 = hidden
     auto_hide_target: f32,
     auto_hide_window_hidden: bool,
     auto_hide_leave_since_ms: Option<u64>,
+    /// Where the auto-hide poll last saw the cursor, and since when.
+    poll_cursor: (POINT, u64),
+    poll_resting: bool,
     context_menu_open: bool,
     mb_pressed_item_id: Option<String>,
     pixmap: Option<Pixmap>,
@@ -165,12 +204,6 @@ enum DockAction {
     },
     Activate(HWND),
     MinimizeAll(Vec<HWND>),
-    ShowContextMenu {
-        hwnd: HWND,
-        screen_x: i32,
-        screen_y: i32,
-        item: Box<DockItem>,
-    },
 }
 
 #[derive(Default)]
@@ -217,6 +250,15 @@ fn commit_config_change(cfg: Config, update_appbar: bool) {
     }
 }
 
+fn register_dock_appbar(hwnd: HWND) {
+    taskbar::register_appbar(hwnd, WM_APP_APPBAR);
+    DOCK.with(|d| {
+        if let Some(s) = d.borrow_mut().as_mut() {
+            s.appbar_registered = true;
+        }
+    });
+}
+
 pub fn init(cfg: &Config) -> Result<(), String> {
     let win = LayeredWindow::create(
         w!("SaplingDock"),
@@ -260,12 +302,17 @@ pub fn init(cfg: &Config) -> Result<(), String> {
         needs_render: false,
         suppress_next_rbuttonup: false,
         lnk_cache: HashMap::new(),
+        icons: HashMap::new(),
+        loading: HashSet::new(),
+        icon_gen: 0,
         fullscreen_lowered: false,
         appbar_registered: false,
         auto_hide_progress: if cfg.dock.auto_hide { 1.0 } else { 0.0 },
         auto_hide_target: if cfg.dock.auto_hide { 1.0 } else { 0.0 },
         auto_hide_window_hidden: cfg.dock.auto_hide,
         auto_hide_leave_since_ms: None,
+        poll_cursor: (POINT::default(), 0),
+        poll_resting: false,
         context_menu_open: false,
         mb_pressed_item_id: None,
         pixmap: None,
@@ -274,8 +321,21 @@ pub fn init(cfg: &Config) -> Result<(), String> {
         mag_track: 0.0,
     };
 
-    let _ = state.relayout(None);
+    // The items are built when this answers: reading the shortcuts and icons takes too long here.
+    let pins = &cfg.dock.pinned;
+    let lnks = pins.iter().filter(|p| is_lnk(p)).cloned().collect();
+    let jobs: Vec<IconJob> = pins
+        .iter()
+        .filter(|p| ProfilePinSpec::parse(p).is_none())
+        .map(|p| icon_job(cfg, p, &friendly_pinned_name(p), cfg.dock.custom_icon_for(p), None, None))
+        .collect();
 
+    let loading = jobs.iter().map(|j| j.key.clone()).collect();
+    if spawn_loader(hwnd, lnks, jobs) {
+        state.loading = loading;
+    } else {
+        let _ = state.relayout(None);
+    }
     DOCK.with(|d| {
         *d.borrow_mut() = Some(state);
     });
@@ -291,12 +351,7 @@ pub fn init(cfg: &Config) -> Result<(), String> {
             let _ = SetTimer(hwnd, TIMER_AUTOHIDE_POLL, AUTOHIDE_POLL_MS, None);
         }
     } else {
-        taskbar::register_appbar(hwnd, WM_APP_APPBAR);
-        DOCK.with(|d| {
-            if let Some(s) = d.borrow_mut().as_mut() {
-                s.appbar_registered = true;
-            }
-        });
+        register_dock_appbar(hwnd);
         update_appbar_pos();
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNA);
@@ -333,12 +388,7 @@ pub fn reregister_appbar() {
     });
     if let Some((h, auto_hide)) = info {
         if !auto_hide {
-            taskbar::register_appbar(h, WM_APP_APPBAR);
-            DOCK.with(|d| {
-                if let Some(s) = d.borrow_mut().as_mut() {
-                    s.appbar_registered = true;
-                }
-            });
+            register_dock_appbar(h);
             update_appbar_pos();
         }
     }
@@ -398,17 +448,66 @@ pub fn on_windows_changed() {
     DOCK.with(|d| {
         if let Ok(mut guard) = d.try_borrow_mut() {
             if let Some(s) = guard.as_mut() {
-                if s.drag.is_some() {
+                let starting = s.items.is_empty() && !s.loading.is_empty();
+                if s.drag.is_some() || starting {
                     return;
                 }
-                let prev = s.capture_screen_positions();
-                animate = s.relayout(Some(prev));
+                animate = s.refresh();
             }
         }
     });
     if animate {
         frameclock::set_animating(true);
     }
+}
+
+/// Takes in what the loader thread finished.
+fn on_loaded() {
+    let mut animate = false;
+    DOCK.with(|d| {
+        if let Ok(mut guard) = d.try_borrow_mut() {
+            if let Some(s) = guard.as_mut() {
+                let done = LOADED.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
+                s.icon_gen += 1;
+                for item in done {
+                    match item {
+                        Loaded::Lnk(path, target) => {
+                            s.lnk_cache.insert(path, target);
+                        }
+                        Loaded::Icon(key, pm) => {
+                            s.loading.remove(&key);
+                            s.icons.insert(key, DockIcon { full: Rc::new(pm), base: None });
+                        }
+                    }
+                }
+                if s.items.is_empty() {
+                    animate = s.relayout(None);
+                } else {
+                    s.render();
+                    s.render_ghost();
+                }
+            }
+        }
+    });
+    if animate {
+        frameclock::set_animating(true);
+    }
+}
+
+/// Icon of a running app without its custom image. Only slow if the dock does not have it.
+pub(crate) fn app_icon(
+    cfg: &Config,
+    path: &str,
+    label: &str,
+    profile: Option<&DockProfileResolution>,
+    exe: &str,
+) -> Rc<Pixmap> {
+    let job = icon_job(cfg, path, label, None, profile, Some(exe));
+    let loaded = DOCK.with(|d| {
+        let guard = d.try_borrow().ok()?;
+        guard.as_ref()?.icons.get(&job.key).map(|i| Rc::clone(&i.full))
+    });
+    loaded.unwrap_or_else(|| load_icon(&job))
 }
 
 pub fn on_theme_changed() {
@@ -448,8 +547,11 @@ pub fn apply_config(cfg: &Config) {
                     s.auto_hide_window_hidden = false;
                     s.auto_hide_leave_since_ms = None;
                 }
+                s.poll_resting = false;
                 appbar_op = Some((s.win.hwnd, want_auto, s.appbar_registered));
                 animate = s.relayout(None);
+                // The old icons stay up until the reloaded ones arrive.
+                s.request_icons(true);
             }
         }
     });
@@ -474,12 +576,7 @@ pub fn apply_config(cfg: &Config) {
                 let _ = ShowWindow(hwnd, SW_SHOWNA);
             }
             if !was_reg {
-                taskbar::register_appbar(hwnd, WM_APP_APPBAR);
-                DOCK.with(|d| {
-                    if let Some(s) = d.borrow_mut().as_mut() {
-                        s.appbar_registered = true;
-                    }
-                });
+                register_dock_appbar(hwnd);
             }
             update_appbar_pos();
         }
@@ -538,11 +635,9 @@ pub fn on_frame() -> bool {
         s.last_frame = Some(now);
         let still_animating = s.step_animation(dt);
         let drag_active = s.drag.is_some();
-        if still_animating || s.needs_render || drag_active {
+        // The mouse handler draws the drag ghost.
+        if still_animating || s.needs_render {
             s.render();
-            if drag_active {
-                s.render_ghost();
-            }
         }
         if s.cfg.dock.auto_hide
             && s.auto_hide_progress >= 0.999
@@ -579,15 +674,13 @@ pub fn on_frame() -> bool {
 impl DockState {
     fn resolve_lnk(&mut self, path: &str) -> String {
         let lower = path.to_ascii_lowercase();
-        if !lower.ends_with(".lnk") {
+        if !is_lnk(path) {
             return lower;
         }
         if let Some(cached) = self.lnk_cache.get(&lower) {
             return cached.clone();
         }
-        let resolved = unsafe { resolve_shell_link(path) }
-            .unwrap_or_else(|| path.to_string())
-            .to_ascii_lowercase();
+        let resolved = lnk_target_lower(path);
         self.lnk_cache.insert(lower, resolved.clone());
         resolved
     }
@@ -639,8 +732,7 @@ impl DockState {
                 .copied()
                 .or_else(|| item.running.as_ref().and_then(|a| old_by_run.get(&a.key).copied()));
             if let Some(old_x) = old_cx {
-                let current_visual_cx = old_x;
-                let delta = (current_visual_cx - new_screen_cx).clamp(-max_off, max_off);
+                let delta = (old_x - new_screen_cx).clamp(-max_off, max_off);
                 item.offset_x = if delta.abs() > 0.35 { delta } else { 0.0 };
             }
         }
@@ -655,7 +747,9 @@ impl DockState {
         &mut self,
         flip_from: Option<(HashMap<String, f32>, HashMap<String, f32>)>,
     ) -> bool {
-        self.rebuild_items();
+        let old = std::mem::take(&mut self.items);
+        self.items = self.build_items(&old);
+        self.request_icons(false);
         self.recompute_geometry();
         if let Some((old_by_id, old_by_run)) = flip_from {
             self.apply_flip_offsets(&old_by_id, &old_by_run);
@@ -663,6 +757,48 @@ impl DockState {
         self.update_targets();
         self.render();
         self.has_pending_animation()
+    }
+
+    /// `relayout` after a window event, which draws only if something visible changed.
+    fn refresh(&mut self) -> bool {
+        let prev = self.capture_screen_positions();
+        let place = (self.win_x, self.win_y, self.win_w, self.win_h, self.scale);
+        let old = std::mem::take(&mut self.items);
+        self.items = self.build_items(&old);
+        self.request_icons(false);
+        let same = self.items.len() == old.len()
+            && self.items.iter().zip(&old).all(|(a, b)| a.looks_like(b));
+        self.recompute_geometry();
+        if same && place == (self.win_x, self.win_y, self.win_w, self.win_h, self.scale) {
+            for (item, old) in self.items.iter_mut().zip(&old) {
+                item.hit_rect = old.hit_rect;
+            }
+            self.update_targets();
+        } else {
+            self.apply_flip_offsets(&prev.0, &prev.1);
+            self.update_targets();
+            self.render();
+        }
+        self.has_pending_animation()
+    }
+
+    /// Asks the loader thread for the icons that are missing, or for all of them.
+    fn request_icons(&mut self, reload: bool) {
+        if self.icons.len() > MAX_DOCK_ICONS {
+            let items = &self.items;
+            self.icons.retain(|k, _| items.iter().any(|it| it.icon.key == *k));
+        }
+        let mut jobs = Vec::new();
+        for item in &self.items {
+            let job = &item.icon;
+            if (reload || !self.icons.contains_key(&job.key)) && self.loading.insert(job.key.clone()) {
+                jobs.push(job.clone());
+            }
+        }
+        let keys: Vec<String> = jobs.iter().map(|j| j.key.clone()).collect();
+        if !jobs.is_empty() && !spawn_loader(self.win.hwnd, Vec::new(), jobs) {
+            self.loading.retain(|k| !keys.contains(k));
+        }
     }
 
     fn cancel_drag_state(&mut self) -> CancelOutcome {
@@ -700,10 +836,10 @@ impl DockState {
         }
     }
 
-    fn rebuild_items(&mut self) {
+    fn build_items(&mut self, old_items: &[DockItem]) -> Vec<DockItem> {
         let mut prev_by_id: HashMap<String, (f32, f32, Option<f32>)> = HashMap::new();
         let mut prev_by_run: HashMap<String, (f32, f32, Option<f32>)> = HashMap::new();
-        for it in &self.items {
+        for it in old_items {
             let st = (it.cur_scale, it.offset_x, it.last_screen_cx);
             prev_by_id.insert(it.id.clone(), st);
             if let Some(app) = &it.running {
@@ -765,15 +901,7 @@ impl DockState {
             let icon_path = if let Some(prof) = &profile {
                 prof.spec.exe.clone()
             } else {
-                matched_app
-                    .as_ref()
-                    .map(|a| {
-                        a.aumid
-                            .as_ref()
-                            .map(|u| format!(r"shell:AppsFolder\{u}"))
-                            .unwrap_or_else(|| a.exe.clone())
-                    })
-                    .unwrap_or_else(|| pinned.clone())
+                matched_app.as_ref().map(app_entry).unwrap_or_else(|| pinned.clone())
             };
             let custom_icon = self
                 .cfg
@@ -792,14 +920,21 @@ impl DockState {
                     })
                 })
                 .map(str::to_string);
+            let icon = icon_job(
+                &self.cfg,
+                &icon_path,
+                &label,
+                custom_icon.as_deref(),
+                profile.as_ref(),
+                matched_app.as_ref().map(|a| a.exe.as_str()),
+            );
 
             new_items.push(DockItem {
                 id,
                 pinned_index: Some(idx),
                 pinned_path: Some(pinned.clone()),
                 label,
-                icon_path,
-                custom_icon,
+                icon,
                 profile,
                 running: matched_app,
                 is_divider_before: false,
@@ -822,10 +957,7 @@ impl DockState {
             let icon_path = if let Some(prof) = &profile {
                 prof.spec.exe.clone()
             } else {
-                app.aumid
-                    .as_ref()
-                    .map(|u| format!(r"shell:AppsFolder\{u}"))
-                    .unwrap_or_else(|| app.exe.clone())
+                app_entry(&app)
             };
             let custom_icon = if show_prof {
                 profile
@@ -857,13 +989,20 @@ impl DockState {
                 .copied()
                 .or_else(|| prev_by_run.get(&app.key).copied())
                 .unwrap_or((1.0, 0.0, None));
+            let icon = icon_job(
+                &self.cfg,
+                &icon_path,
+                &label,
+                custom_icon.as_deref(),
+                profile.as_ref(),
+                Some(&app.exe),
+            );
             new_items.push(DockItem {
                 id,
                 pinned_index: None,
                 pinned_path: None,
                 label,
-                icon_path,
-                custom_icon,
+                icon,
                 profile,
                 running: Some(app),
                 is_divider_before: false,
@@ -877,13 +1016,13 @@ impl DockState {
         }
 
         // The tracker lists apps by Z-order; keep icons where they were and add new ones at the end.
-        let old_ids: Vec<&str> = self.items.iter().map(|it| it.id.as_str()).collect();
+        let old_ids: Vec<&str> = old_items.iter().map(|it| it.id.as_str()).collect();
         keep_previous_order(&mut new_items[first_running..], &old_ids, |it| &it.id);
         if let Some(first) = new_items.get_mut(first_running) {
             first.is_divider_before = has_pinned;
         }
 
-        self.items = new_items;
+        new_items
     }
 
     fn base_metrics(&self) -> (f32, f32, f32, f32, f32, f32, f32) {
@@ -939,7 +1078,6 @@ impl DockState {
         }
 
         // Compute unmagnified center X for each item inside window coords
-        let (icon, gap, _, _, _, div_w, _) = self.base_metrics();
         let pure_items_w = item_run_width(&self.items, icon, gap, div_w, false);
         let start_x = (self.win_w as f32 - pure_items_w) * 0.5;
         let (_, placements) = layout_item_run(&self.items, start_x, icon, gap, div_w, false);
@@ -1105,14 +1243,14 @@ impl DockState {
                 .iter()
                 .map(|&idx| icon * self.items[idx].cur_scale)
                 .collect();
-            let pin_w = section_width(&pin_widths, pin_slot, icon, gap, gap_f);
+            let pin_w = section_width(&pin_widths, icon, gap, gap_f);
 
             let run_widths: Vec<f32> = rem_running
                 .iter()
                 .map(|&idx| icon * self.items[idx].cur_scale)
                 .collect();
             let run_col_f = if dragged_is_running { 1.0 - gap_f } else { 0.0 };
-            let run_w = section_width(&run_widths, dragged_run_pos, icon, gap, run_col_f);
+            let run_w = section_width(&run_widths, icon, gap, run_col_f);
 
             let div_f = if rem_pinned.is_empty() && rem_running.is_empty() {
                 0.0
@@ -1224,6 +1362,14 @@ impl DockState {
     }
 
     fn render(&mut self) {
+        if self.auto_hide_window_hidden {
+            // Drawn when it is revealed, with every icon in its place.
+            for item in &mut self.items {
+                item.last_screen_cx = None;
+            }
+            self.needs_render = true;
+            return;
+        }
         let w = self.win_w.max(1) as u32;
         let h = self.win_h.max(1) as u32;
         let mut pixmap = match self.pixmap.take() {
@@ -1303,19 +1449,6 @@ impl DockState {
                 hovered_rect = [ix, iy, sz, sz];
             }
 
-            let (scale_key, full_pm) = resolve_icon_for_dock(
-                &self.cfg,
-                &self.items[i].icon_path,
-                &self.items[i].label,
-                self.items[i].custom_icon.as_deref(),
-                self.items[i].profile.as_ref(),
-                self.items[i].running.as_ref().map(|a| a.exe.as_str()),
-            );
-            let icon_pm = if (self.items[i].cur_scale - 1.0).abs() < 0.002 {
-                icons::get_scaled_icon_rc(&scale_key, &full_pm, base_px)
-            } else {
-                full_pm
-            };
             let lift = self
                 .bounces
                 .iter()
@@ -1323,21 +1456,19 @@ impl DockState {
                 .map_or(0.0, |(_, start, _)| {
                     bounce_height(start.elapsed().as_secs_f32()) * (icon * 0.45).min(iy)
                 });
-            let sx = sz / icon_pm.width() as f32;
-            let sy = sz / icon_pm.height() as f32;
-            let paint = PixmapPaint {
-                opacity: 1.0,
-                blend_mode: tiny_skia::BlendMode::SourceOver,
-                quality: FilterQuality::Bilinear,
-            };
-            pixmap.draw_pixmap(
-                0,
-                0,
-                (*icon_pm).as_ref(),
-                &paint,
-                Transform::from_scale(sx, sy).post_translate(ix, iy - lift),
-                None,
-            );
+            let key = &self.items[i].icon.key;
+            if let Some(DockIcon { full, base }) = self.icons.get_mut(key) {
+                let pm = if (self.items[i].cur_scale - 1.0).abs() < 0.002 {
+                    if base.as_ref().is_none_or(|b| b.width() != base_px) {
+                        let scaled_key = format!("{key}#{}", self.icon_gen);
+                        *base = Some(icons::get_scaled_icon_rc(&scaled_key, full, base_px));
+                    }
+                    base.as_ref().unwrap_or(full)
+                } else {
+                    full
+                };
+                draw_icon(&mut pixmap, pm, ix, iy - lift, sz);
+            }
 
             if let Some(app) = &self.items[i].running {
                 let count = running_dot_count(app.windows.len());
@@ -1417,29 +1548,23 @@ impl DockState {
             fill_path(&mut pixmap, &shadow_path, Color::from_rgba8(0, 0, 0, 75));
         }
 
-        let (_, icon_pm) = resolve_icon_for_dock(
-            &self.cfg,
-            &drag.icon_path,
-            &drag.label,
-            drag.custom_icon.as_deref(),
-            drag.profile.as_ref(),
-            None,
-        );
-        let sx = g_icon / icon_pm.width() as f32;
-        let sy = g_icon / icon_pm.height() as f32;
-        let paint = PixmapPaint {
-            opacity: if drag.will_remove { 0.80 } else { 0.96 },
-            blend_mode: tiny_skia::BlendMode::SourceOver,
-            quality: FilterQuality::Bilinear,
-        };
-        pixmap.draw_pixmap(
-            0,
-            0,
-            (*icon_pm).as_ref(),
-            &paint,
-            Transform::from_scale(sx, sy).post_translate(icon_x, icon_y),
-            None,
-        );
+        if let Some(DockIcon { full, .. }) = self.icons.get(&drag.icon_key) {
+            let sx = g_icon / full.width() as f32;
+            let sy = g_icon / full.height() as f32;
+            let paint = PixmapPaint {
+                opacity: if drag.will_remove { 0.80 } else { 0.96 },
+                blend_mode: tiny_skia::BlendMode::SourceOver,
+                quality: FilterQuality::Bilinear,
+            };
+            pixmap.draw_pixmap(
+                0,
+                0,
+                (**full).as_ref(),
+                &paint,
+                Transform::from_scale(sx, sy).post_translate(icon_x, icon_y),
+                None,
+            );
+        }
 
         let badge = if drag.will_remove {
             Some(("Remove", Color::from_rgba8(255, 69, 58, 190)))
@@ -1514,11 +1639,8 @@ fn decide_running_app_click(states: &[(usize, bool, bool)]) -> RunningClickDecis
         let pos = order.iter().position(|&i| i == fg_idx).unwrap_or(0);
         return RunningClickDecision::ActivateIndex(order[(pos + 1) % order.len()]);
     }
-    if let Some(idx) = states.iter().position(|&(_, _, min)| !min) {
-        RunningClickDecision::ActivateIndex(idx)
-    } else {
-        RunningClickDecision::ActivateIndex(0)
-    }
+    let first_visible = states.iter().position(|&(_, _, min)| !min);
+    RunningClickDecision::ActivateIndex(first_visible.unwrap_or(0))
 }
 
 fn decide_running_click_with_shift(
@@ -1548,10 +1670,7 @@ fn evaluate_autohide(
     now_ms: u64,
     leave_since: Option<u64>,
 ) -> (f32, Option<u64>) {
-    if !auto_hide {
-        return (0.0, None);
-    }
-    if interacting {
+    if !auto_hide || interacting {
         return (0.0, None);
     }
     if fullscreen_lowered && cur_target >= 0.5 && !at_bottom_edge {
@@ -1638,47 +1757,164 @@ fn merge_running_entries(
     merged
 }
 
-fn resolve_icon_for_dock(
+fn plain_icon_key(path: &str, fallback_exe: &str) -> String {
+    format!("{path}|{fallback_exe}").to_ascii_lowercase()
+}
+
+fn icon_job(
     cfg: &Config,
     icon_path: &str,
     label: &str,
     custom_icon: Option<&str>,
     profile: Option<&DockProfileResolution>,
     running_exe: Option<&str>,
-) -> (String, std::rc::Rc<Pixmap>) {
-    if let Some(custom) = custom_icon {
-        return (
-            format!("custom:{custom}"),
-            icons::get_custom_icon_rc(custom, icon_path, label),
-        );
-    }
-    if let Some(prof) = profile.filter(|p| p.show_profile_identity) {
-        let base_custom = cfg.dock.custom_icon_for(&prof.spec.exe);
-        let key = format!(
-            "prof:{}:{}:{}:{}",
-            prof.spec.encode(),
-            prof.badge.display_name,
-            prof.badge.avatar_mtime,
-            base_custom.unwrap_or("")
-        );
-        return (
-            key,
-            browser_profiles::get_badged_icon_rc(
-                &prof.spec.exe,
-                &prof.browser_name,
-                base_custom,
-                &prof.badge,
-            ),
-        );
-    }
+) -> IconJob {
+    let badged = profile
+        .filter(|p| p.show_profile_identity)
+        .map(|p| (p.clone(), cfg.dock.custom_icon_for(&p.spec.exe).map(str::to_string)));
     let fallback_exe = running_exe
         .or_else(|| profile.map(|p| p.spec.exe.as_str()))
         .unwrap_or("");
-    let key = format!("{icon_path}|{fallback_exe}");
-    (
+    let key = if let Some(custom) = custom_icon {
+        format!("custom:{custom}")
+    } else if let Some((prof, base_custom)) = &badged {
+        format!(
+            "prof:{}:{}:{:?}:{}:{:?}:{}",
+            prof.spec.encode(),
+            prof.badge.display_name,
+            prof.badge.avatar_path,
+            prof.badge.avatar_mtime,
+            prof.badge.color_rgba,
+            base_custom.as_deref().unwrap_or("")
+        )
+    } else {
+        plain_icon_key(icon_path, fallback_exe)
+    };
+    IconJob {
         key,
-        icons::get_icon_with_fallback_rc(icon_path, fallback_exe, label),
-    )
+        path: icon_path.to_string(),
+        label: label.to_string(),
+        custom: custom_icon.map(str::to_string),
+        profile: badged,
+        fallback_exe: fallback_exe.to_string(),
+    }
+}
+
+/// Slow: reads the icon from the shell or from disk.
+fn load_icon(job: &IconJob) -> Rc<Pixmap> {
+    if let Some(custom) = &job.custom {
+        return icons::get_custom_icon_rc(custom, &job.path, &job.label);
+    }
+    if let Some((prof, base_custom)) = &job.profile {
+        return browser_profiles::get_badged_icon_rc(
+            &prof.spec.exe,
+            &prof.browser_name,
+            base_custom.as_deref(),
+            &prof.badge,
+        );
+    }
+    icons::get_icon_with_fallback_rc(&job.path, &job.fallback_exe, &job.label)
+}
+
+/// Reads shortcuts and icons on a thread of its own, then posts `WM_DOCK_LOADED` once.
+/// Returns false if there is nothing to load.
+fn spawn_loader(hwnd: HWND, lnks: Vec<String>, jobs: Vec<IconJob>) -> bool {
+    if jobs.is_empty() {
+        return false;
+    }
+    load_on_thread(hwnd, WM_DOCK_LOADED, &LOADED, move || {
+        let mut done: Vec<Loaded> = Vec::new();
+        for path in lnks {
+            done.push(Loaded::Lnk(path.to_ascii_lowercase(), lnk_target_lower(&path)));
+        }
+        for job in jobs {
+            let pm = Rc::try_unwrap(load_icon(&job)).unwrap_or_else(|rc| (*rc).clone());
+            done.push(Loaded::Icon(job.key, pm));
+        }
+        done
+    })
+}
+
+/// Runs `work` on a thread with COM, adds what it returns to `out` and posts `msg` to `hwnd`.
+/// Returns false if the thread could not start.
+pub(crate) fn load_on_thread<T: Send>(
+    hwnd: HWND,
+    msg: u32,
+    out: &'static Mutex<Vec<T>>,
+    work: impl FnOnce() -> Vec<T> + Send + 'static,
+) -> bool {
+    let raw = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new().name("icon-loader".into()).spawn(move || {
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let done = work();
+        if let Ok(mut l) = out.lock() {
+            l.extend(done);
+        }
+        unsafe {
+            let _ = PostMessageW(HWND(raw as *mut _), msg, WPARAM(0), LPARAM(0));
+            if com {
+                CoUninitialize();
+            }
+        }
+    });
+    if let Err(e) = &spawned {
+        log::warn!("Failed to start an icon loader: {e}");
+    }
+    spawned.is_ok()
+}
+
+/// Draws `src` in an `sz` square at `(x, y)`. Matches `Pixmap::draw_pixmap` with bilinear
+/// filtering to within 1/255, at a fraction of the cost.
+fn draw_icon(dst: &mut Pixmap, src: &Pixmap, x: f32, y: f32, sz: f32) {
+    let (sw, sh) = (src.width() as usize, src.height() as usize);
+    let (scale_x, scale_y) = (sz / sw as f32, sz / sh as f32);
+    // Like tiny-skia, an icon that is not scaled is not filtered either.
+    let filter = scale_x != 1.0 || scale_y != 1.0;
+    // Covered pixels: those whose centre is inside, in tiny-skia's 1/64 px steps.
+    let span = |from: f32, max: u32| {
+        let edge = |v: f32| ((((v * 64.0) as i32) + 32) >> 6).clamp(0, max as i32) as usize;
+        edge(from)..edge(from + sz)
+    };
+    // The two source pixels behind a target pixel, and the weight of the second.
+    let sample = |p: usize, origin: f32, scale: f32, n: usize| {
+        let at = (p as f32 + 0.5 - origin) / scale;
+        let clamp = |v: f32| (v.floor().max(0.0) as usize).min(n - 1);
+        if filter {
+            (clamp(at - 0.5), clamp(at + 0.5), (at + 0.5) - (at + 0.5).floor())
+        } else {
+            (clamp(at), clamp(at), 0.0)
+        }
+    };
+    let cols: Vec<(usize, usize, f32)> =
+        span(x, dst.width()).map(|px| sample(px, x, scale_x, sw)).collect();
+    let (rows, first) = (span(y, dst.height()), span(x, dst.width()).start);
+    let dst_w = dst.width() as usize;
+    let (src_px, dst_px) = (src.data().as_chunks::<4>().0, dst.data_mut().as_chunks_mut::<4>().0);
+    let mut line = vec![[0.0f32; 4]; sw];
+    for py in rows {
+        let (y0, y1, fy) = sample(py, y, scale_y, sh);
+        let (top, bottom) = (&src_px[y0 * sw..][..sw], &src_px[y1 * sw..][..sw]);
+        for ((out, a), b) in line.iter_mut().zip(top).zip(bottom) {
+            for c in 0..4 {
+                out[c] = a[c] as f32 * (1.0 - fy) + b[c] as f32 * fy;
+            }
+        }
+        let out_row = &mut dst_px[py * dst_w + first..][..cols.len()];
+        for (out, &(x0, x1, fx)) in out_row.iter_mut().zip(&cols) {
+            let (a, b) = (line[x0], line[x1]);
+            let mut s = [0.0f32; 4];
+            for c in 0..4 {
+                s[c] = a[c] * (1.0 - fx) + b[c] * fx;
+            }
+            if s[3] == 0.0 {
+                continue;
+            }
+            let keep = 1.0 - s[3] / 255.0;
+            for c in 0..4 {
+                out[c] = (s[c] + out[c] as f32 * keep + 0.5) as u8;
+            }
+        }
+    }
 }
 
 fn launch_dock_target(target: &str, new_window: bool) {
@@ -1817,6 +2053,18 @@ fn draw_pill_label(
     );
 }
 
+impl DockItem {
+    /// True when both are drawn the same.
+    fn looks_like(&self, other: &Self) -> bool {
+        let dots = |it: &Self| it.running.as_ref().map(|a| running_dot_count(a.windows.len()));
+        self.id == other.id
+            && self.label == other.label
+            && self.icon.key == other.icon.key
+            && self.is_divider_before == other.is_divider_before
+            && dots(self) == dots(other)
+    }
+}
+
 fn item_run_width(items: &[DockItem], icon: f32, gap: f32, div_w: f32, use_scale: bool) -> f32 {
     let mut w = 0.0f32;
     for (i, item) in items.iter().enumerate() {
@@ -1857,13 +2105,12 @@ fn layout_item_run(
     (divider_x, out)
 }
 
-fn section_width(widths: &[f32], slot: usize, gap_item_w: f32, gap: f32, f: f32) -> f32 {
+fn section_width(widths: &[f32], gap_item_w: f32, gap: f32, f: f32) -> f32 {
     let n = widths.len();
     if n == 0 {
         return gap_item_w * f;
     }
     let items_sum: f32 = widths.iter().sum();
-    let _ = slot;
     items_sum + (n - 1) as f32 * gap + (gap_item_w + gap) * f
 }
 
@@ -1987,6 +2234,14 @@ fn apply_drop_to_pinned(
     }
 }
 
+/// How `app` is written as a dock entry: its AppsFolder path, or its exe when it has no AUMID.
+fn app_entry(app: &AppGroup) -> String {
+    match &app.aumid {
+        Some(aumid) => format!(r"shell:AppsFolder\{aumid}"),
+        None => app.exe.clone(),
+    }
+}
+
 fn item_pin_entry(item: &DockItem) -> Option<String> {
     if let Some(p) = &item.pinned_path {
         if !p.is_empty() {
@@ -2002,11 +2257,7 @@ fn item_pin_entry(item: &DockItem) -> Option<String> {
         }
     }
     if let Some(app) = &item.running {
-        let entry = app
-            .aumid
-            .as_ref()
-            .map(|a| format!(r"shell:AppsFolder\{a}"))
-            .unwrap_or_else(|| app.exe.clone());
+        let entry = app_entry(app);
         if !entry.is_empty() {
             return Some(entry);
         }
@@ -2074,7 +2325,8 @@ unsafe extern "system" fn dock_wndproc(
                         }
                         s.mouse_x = mx;
                         s.mouse_y = my;
-                        s.needs_render = true;
+                        // A drag moves the ghost; the dock itself changes only with the slot.
+                        s.needs_render |= s.drag.is_none();
 
                         let sx = s.win_x + mx.round() as i32;
                         let sy = s.win_y + my.round() as i32;
@@ -2099,10 +2351,7 @@ unsafe extern "system" fn dock_wndproc(
                                                     .as_ref()
                                                     .map(|a| a.key.clone()),
                                                 pin_entry,
-                                                label: item.label.clone(),
-                                                icon_path: item.icon_path.clone(),
-                                                custom_icon: item.custom_icon.clone(),
-                                                profile: item.profile.clone(),
+                                                icon_key: item.icon.key.clone(),
                                                 grab_offset_x: press.grab_offset_x,
                                                 grab_offset_y: press.grab_offset_y,
                                                 cur_sx: sx,
@@ -2304,10 +2553,8 @@ unsafe extern "system" fn dock_wndproc(
             let fg = GetForegroundWindow();
             let shift_held = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
 
-            let mut hide_ghost: Option<HWND> = None;
-            let mut release_cap = false;
+            let mut outcome = CancelOutcome::default();
             let mut save_cfg: Option<Config> = None;
-            let mut animate = false;
 
             let action = DOCK.with(|d| {
                 let Ok(mut guard) = d.try_borrow_mut() else {
@@ -2326,8 +2573,8 @@ unsafe extern "system" fn dock_wndproc(
                     if !s.mouse_inside {
                         s.hovered_idx = None;
                     }
-                    release_cap = true;
-                    hide_ghost = s.ghost.as_ref().map(|g| g.hwnd);
+                    outcome.release_capture = true;
+                    outcome.hide_ghost = s.ghost.as_ref().map(|g| g.hwnd);
 
                     let (mut old_by_id, mut old_by_run) = s.capture_screen_positions();
                     let drop_cx = drag.cur_sx as f32 - drag.grab_offset_x;
@@ -2350,7 +2597,7 @@ unsafe extern "system" fn dock_wndproc(
                     if changed {
                         save_cfg = Some(s.cfg.clone());
                     }
-                    animate = s.relayout(Some((old_by_id, old_by_run)));
+                    outcome.animate = s.relayout(Some((old_by_id, old_by_run)));
                     return DockAction::None;
                 }
 
@@ -2365,9 +2612,9 @@ unsafe extern "system" fn dock_wndproc(
                     s.hovered_idx = None;
                     s.update_targets();
                     s.render();
-                    animate = s.has_pending_animation();
+                    outcome.animate = s.has_pending_animation();
                 }
-                release_cap = true;
+                outcome.release_capture = true;
 
                 let Some(idx) = s.hit_test(mx, my) else {
                     return DockAction::None;
@@ -2410,7 +2657,7 @@ unsafe extern "system" fn dock_wndproc(
                         s.bounces.retain(|(b, _, _)| *b != id);
                         let until = BOUNCE_MAX_HOPS * BOUNCE_HOP_SECS;
                         s.bounces.push((id, std::time::Instant::now(), until));
-                        animate = true;
+                        outcome.animate = true;
                     }
                     DockAction::Launch {
                         target,
@@ -2421,24 +2668,7 @@ unsafe extern "system" fn dock_wndproc(
                 }
             });
 
-            if let Some(gh) = hide_ghost {
-                let _ = ShowWindow(gh, SW_HIDE);
-                DOCK.with(|d| {
-                    if let Ok(mut guard) = d.try_borrow_mut() {
-                        if let Some(s) = guard.as_mut() {
-                            if let Some(g) = s.ghost.as_mut() {
-                                g.release_surface();
-                            }
-                        }
-                    }
-                });
-            }
-            if release_cap {
-                let _ = ReleaseCapture();
-            }
-            if animate {
-                frameclock::set_animating(true);
-            }
+            finish_cancel_interaction(outcome, true, true);
             if let Some(cfg) = save_cfg {
                 commit_config_change(cfg, true);
             }
@@ -2451,7 +2681,7 @@ unsafe extern "system" fn dock_wndproc(
                         let _ = ShowWindowAsync(w, SW_MINIMIZE);
                     }
                 }
-                _ => {}
+                DockAction::None => {}
             }
             LRESULT(0)
         }
@@ -2476,36 +2706,23 @@ unsafe extern "system" fn dock_wndproc(
             let mx = (lparam.0 as i16) as f32;
             let my = ((lparam.0 >> 16) as i16) as f32;
 
-            let action = DOCK.with(|d| {
+            let menu = DOCK.with(|d| {
                 let Ok(mut guard) = d.try_borrow_mut() else {
-                    return DockAction::None;
+                    return None;
                 };
-                let Some(s) = guard.as_mut() else {
-                    return DockAction::None;
-                };
+                let s = guard.as_mut()?;
                 if s.suppress_next_rbuttonup {
                     s.suppress_next_rbuttonup = false;
-                    return DockAction::None;
+                    return None;
                 }
-                let Some(idx) = s.hit_test(mx, my) else {
-                    return DockAction::None;
-                };
-                DockAction::ShowContextMenu {
-                    hwnd: s.win.hwnd,
-                    screen_x: s.win_x + mx.round() as i32,
-                    screen_y: s.win_y + my.round() as i32,
-                    item: Box::new(s.items[idx].clone()),
-                }
+                let item = s.items[s.hit_test(mx, my)?].clone();
+                let screen_x = s.win_x + mx.round() as i32;
+                let screen_y = s.win_y + my.round() as i32;
+                Some((s.win.hwnd, screen_x, screen_y, item))
             });
 
-            if let DockAction::ShowContextMenu {
-                hwnd,
-                screen_x,
-                screen_y,
-                item,
-            } = action
-            {
-                show_context_menu(hwnd, screen_x, screen_y, *item);
+            if let Some((hwnd, screen_x, screen_y, item)) = menu {
+                show_context_menu(hwnd, screen_x, screen_y, item);
             }
             LRESULT(0)
         }
@@ -2646,6 +2863,10 @@ unsafe extern "system" fn dock_wndproc(
             }
             LRESULT(0)
         }
+        WM_DOCK_LOADED => {
+            on_loaded();
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_AUTOHIDE_POLL {
                 let mut pt = POINT::default();
@@ -2653,6 +2874,7 @@ unsafe extern "system" fn dock_wndproc(
                 let now_ms = GetTickCount64();
                 let mut show_hwnd: Option<HWND> = None;
                 let mut animate = false;
+                let mut new_interval: Option<u32> = None;
 
                 DOCK.with(|d| {
                     if let Ok(mut guard) = d.try_borrow_mut() {
@@ -2697,10 +2919,25 @@ unsafe extern "system" fn dock_wndproc(
                             } else if (s.auto_hide_progress - s.auto_hide_target).abs() > 0.002 {
                                 animate = true;
                             }
+                            if pt != s.poll_cursor.0 {
+                                s.poll_cursor = (pt, now_ms);
+                            }
+                            // Close to the edge it always polls fast, so a nudge down is not late.
+                            let resting = s.auto_hide_window_hidden
+                                && now_ms.saturating_sub(s.poll_cursor.1) >= AUTOHIDE_REST_AFTER_MS
+                                && !(s.mon_top + s.mon_h * 7 / 8..=s.mon_top + s.mon_h).contains(&pt.y);
+                            if resting != s.poll_resting {
+                                s.poll_resting = resting;
+                                new_interval =
+                                    Some(if resting { AUTOHIDE_REST_POLL_MS } else { AUTOHIDE_POLL_MS });
+                            }
                         }
                     }
                 });
 
+                if let Some(ms) = new_interval {
+                    let _ = SetTimer(hwnd, TIMER_AUTOHIDE_POLL, ms, None);
+                }
                 if let Some(h) = show_hwnd {
                     let _ = ShowWindow(h, SW_SHOWNA);
                 }
@@ -3116,6 +3353,17 @@ fn friendly_pinned_name(path: &str) -> String {
         .to_string()
 }
 
+fn is_lnk(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".lnk")
+}
+
+/// Lowercase target of a shortcut, or its own path when it has none.
+fn lnk_target_lower(path: &str) -> String {
+    unsafe { resolve_shell_link(path) }
+        .unwrap_or_else(|| path.to_string())
+        .to_ascii_lowercase()
+}
+
 unsafe fn resolve_shell_link(lnk_path: &str) -> Option<String> {
     let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
     let persist: IPersistFile = link.cast().ok()?;
@@ -3136,6 +3384,28 @@ unsafe fn resolve_shell_link(lnk_path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draw_icon_matches_tiny_skia() {
+        let mut src = Pixmap::new(128, 128).unwrap();
+        let shape = rounded_rect(5.0, 9.0, 110.0, 101.0, 24.0).unwrap();
+        fill_path(&mut src, &shape, Color::from_rgba8(230, 90, 20, 200));
+        fill_path(&mut src, &circle(70.0, 60.0, 31.0).unwrap(), Color::from_rgba8(10, 240, 130, 255));
+        for i in 0..60 {
+            let f = i as f32;
+            let sz = if i % 6 == 0 { 128.0 } else { 58.0 + f * 1.37 };
+            let (x, y) = (-20.0 + f * 1.713, 70.0 - f * 1.39);
+            let mut want = Pixmap::new(150, 130).unwrap();
+            want.fill(Color::from_rgba8(40, 60, 90, 120));
+            let mut got = want.clone();
+            draw_icon(&mut got, &src, x, y, sz);
+            let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
+            let at = Transform::from_scale(sz / 128.0, sz / 128.0).post_translate(x, y);
+            want.draw_pixmap(0, 0, src.as_ref(), &paint, at, None);
+            let worst = got.data().iter().zip(want.data()).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(1), "size {sz} at {x},{y}: off by {worst:?}");
+        }
+    }
 
     #[test]
     fn drag_slot_boundaries_and_empty() {

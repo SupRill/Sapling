@@ -8,14 +8,18 @@ use std::ffi::{c_void, OsStr};
 use std::hash::{Hash, Hasher};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
+use std::time::SystemTime;
 use tiny_skia::{BlendMode, Color, FilterQuality, Pixmap, PixmapPaint, Transform};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HBITMAP,
+};
+use windows::Win32::Storage::Packaging::Appx::{
+    ClosePackageInfo, GetPackageApplicationIds, OpenPackageInfoByFullName,
 };
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
@@ -43,33 +47,52 @@ struct MenubarIconKey {
 }
 
 thread_local! {
-    static ICON_CACHE: RefCell<HashMap<String, Rc<Pixmap>>> = RefCell::new(HashMap::new());
-    static DOCK_SCALED_ICON_CACHE: RefCell<HashMap<(String, u32), Rc<Pixmap>>> = RefCell::new(HashMap::new());
-    static EXE_ICON_CACHE: RefCell<HashMap<String, Option<Pixmap>>> = RefCell::new(HashMap::new());
+    static ICON_CACHE: RefCell<HashMap<String, (Rc<Pixmap>, Option<FileTimes>)>> = RefCell::new(HashMap::new());
+    static DOCK_SCALED_ICON_CACHE: RefCell<HashMap<(String, u32), (Weak<Pixmap>, Rc<Pixmap>)>> = RefCell::new(HashMap::new());
+    static EXE_ICON_CACHE: RefCell<HashMap<String, (Option<Pixmap>, Option<FileTimes>)>> = RefCell::new(HashMap::new());
     static MENUBAR_ICON_CACHE: RefCell<HashMap<MenubarIconKey, Pixmap>> = RefCell::new(HashMap::new());
 }
 
 static APPS_FOLDER_FAMILY_MAP: OnceLock<HashMap<String, String>> = OnceLock::new();
 
+/// Inserts into an icon cache, emptying it first once it is full.
+fn insert_capped<K: Hash + Eq, V>(cache: &RefCell<HashMap<K, V>>, max: usize, key: K, value: V) {
+    let mut map = cache.borrow_mut();
+    if map.len() >= max {
+        map.clear();
+    }
+    map.insert(key, value);
+}
+
+/// When the files behind an icon last changed, for the one or two paths in its cache key.
+/// `None` in the caches means a stand-in was used, so the icon is worth trying again.
+type FileTimes = [Option<SystemTime>; 2];
+
+fn file_times(key: &str) -> FileTimes {
+    let key = key.strip_prefix("custom:").unwrap_or(key);
+    let (first, second) = key.split_once('|').unwrap_or((key, ""));
+    [first, second].map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
+fn cached_icon(key: &str) -> Option<Rc<Pixmap>> {
+    ICON_CACHE.with(|c| c.borrow().get(key).map(|(icon, _)| Rc::clone(icon)))
+}
+
+/// Caches a loaded icon, or a letter box named after the app when there is none.
+fn cache_icon(key: String, loaded: Option<Pixmap>, fallback_name: &str) -> Rc<Pixmap> {
+    let times = loaded.is_some().then(|| file_times(&key));
+    let icon = Rc::new(loaded.unwrap_or_else(|| make_fallback_icon(fallback_name, 128)));
+    ICON_CACHE.with(|c| insert_capped(c, MAX_ICON_CACHE, key, (Rc::clone(&icon), times)));
+    icon
+}
+
 pub fn get_icon_rc(parsing_path: &str, fallback_name: &str) -> Rc<Pixmap> {
     let key = parsing_path.to_ascii_lowercase();
-    if let Some(existing) = ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+    if let Some(existing) = cached_icon(&key) {
         return existing;
     }
 
-    let pixmap = Rc::new(
-        load_shell_icon(parsing_path, 128)
-            .unwrap_or_else(|| make_fallback_icon(fallback_name, 128)),
-    );
-
-    ICON_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() >= MAX_ICON_CACHE {
-            map.clear();
-        }
-        map.insert(key, Rc::clone(&pixmap));
-    });
-    pixmap
+    cache_icon(key, load_shell_icon(parsing_path, 128), fallback_name)
 }
 
 pub fn get_icon(parsing_path: &str, fallback_name: &str) -> Pixmap {
@@ -83,28 +106,16 @@ pub fn get_icon_with_fallback_rc(
     fallback_name: &str,
 ) -> Rc<Pixmap> {
     let key = format!("{parsing_path}|{fallback_exe}").to_ascii_lowercase();
-    if let Some(existing) = ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+    if let Some(existing) = cached_icon(&key) {
         return existing;
     }
 
-    let pixmap = Rc::new(
-        load_shell_icon(parsing_path, 128)
-            .or_else(|| {
-                (!fallback_exe.is_empty() && !fallback_exe.eq_ignore_ascii_case(parsing_path))
-                    .then(|| load_shell_icon(fallback_exe, 128))
-                    .flatten()
-            })
-            .unwrap_or_else(|| make_fallback_icon(fallback_name, 128)),
-    );
-
-    ICON_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() >= MAX_ICON_CACHE {
-            map.clear();
-        }
-        map.insert(key, Rc::clone(&pixmap));
+    let loaded = load_shell_icon(parsing_path, 128).or_else(|| {
+        (!fallback_exe.is_empty() && !fallback_exe.eq_ignore_ascii_case(parsing_path))
+            .then(|| load_shell_icon(fallback_exe, 128))
+            .flatten()
     });
-    pixmap
+    cache_icon(key, loaded, fallback_name)
 }
 
 /// Load a user-chosen custom icon image (`.png`, `.ico`, `.jpg`, `.webp`, `.bmp`, ...)
@@ -115,20 +126,12 @@ pub fn get_custom_icon_rc(
     fallback_name: &str,
 ) -> Rc<Pixmap> {
     let key = format!("custom:{}", custom_image_path.to_ascii_lowercase());
-    if let Some(existing) = ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+    if let Some(existing) = cached_icon(&key) {
         return existing;
     }
 
     if let Some(pixmap) = load_custom_image(custom_image_path, 128) {
-        let rc = Rc::new(pixmap);
-        ICON_CACHE.with(|c| {
-            let mut map = c.borrow_mut();
-            if map.len() >= MAX_ICON_CACHE {
-                map.clear();
-            }
-            map.insert(key, Rc::clone(&rc));
-        });
-        return rc;
+        return cache_icon(key, Some(pixmap), fallback_name);
     }
 
     get_icon_rc(fallback_parsing_path, fallback_name)
@@ -149,19 +152,19 @@ pub fn get_scaled_icon_rc(cache_key: &str, src: &Rc<Pixmap>, target_px: u32) -> 
         return Rc::clone(src);
     }
     let key = (cache_key.to_ascii_lowercase(), target);
-    if let Some(existing) = DOCK_SCALED_ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+    let hit = DOCK_SCALED_ICON_CACHE.with(|c| {
+        let cache = c.borrow();
+        let (from, scaled) = cache.get(&key)?;
+        std::ptr::eq(from.as_ptr(), Rc::as_ptr(src)).then(|| Rc::clone(scaled))
+    });
+    if let Some(existing) = hit {
         return existing;
     }
     let scaled = fit_pixmap_square(src, target)
         .map(Rc::new)
         .unwrap_or_else(|| Rc::clone(src));
-    DOCK_SCALED_ICON_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() >= MAX_DOCK_SCALED_ICON_CACHE {
-            map.clear();
-        }
-        map.insert(key, Rc::clone(&scaled));
-    });
+    let entry = (Rc::downgrade(src), Rc::clone(&scaled));
+    DOCK_SCALED_ICON_CACHE.with(|c| insert_capped(c, MAX_DOCK_SCALED_ICON_CACHE, key, entry));
     scaled
 }
 
@@ -170,25 +173,21 @@ pub fn get_exe_icon_opt(path: &str) -> Option<Pixmap> {
         return None;
     }
     let key = path.to_ascii_lowercase();
-    if let Some(existing) = EXE_ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+    if let Some(existing) = EXE_ICON_CACHE.with(|c| c.borrow().get(&key).map(|(icon, _)| icon.clone())) {
         return existing;
     }
     let pixmap = load_shell_icon(path, 64);
-    EXE_ICON_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() >= MAX_EXE_ICON_CACHE {
-            map.clear();
-        }
-        map.insert(key, pixmap.clone());
-    });
+    let times = pixmap.is_some().then(|| file_times(&key));
+    EXE_ICON_CACHE.with(|c| insert_capped(c, MAX_EXE_ICON_CACHE, key, (pixmap.clone(), times)));
     pixmap
 }
 
+/// Drops every icon whose file has changed since it was loaded, so the rest need not load again.
 pub fn clear_cache() {
-    ICON_CACHE.with(|c| c.borrow_mut().clear());
-    DOCK_SCALED_ICON_CACHE.with(|c| c.borrow_mut().clear());
-    EXE_ICON_CACHE.with(|c| c.borrow_mut().clear());
-    MENUBAR_ICON_CACHE.with(|c| c.borrow_mut().clear());
+    let fresh = |key: &str, times: &Option<FileTimes>| times.is_some_and(|t| t == file_times(key));
+    ICON_CACHE.with(|c| c.borrow_mut().retain(|key, (_, times)| fresh(key, times)));
+    EXE_ICON_CACHE.with(|c| c.borrow_mut().retain(|key, (_, times)| fresh(key, times)));
+    DOCK_SCALED_ICON_CACHE.with(|c| c.borrow_mut().retain(|_, (from, _)| from.strong_count() > 0));
     crate::browser_profiles::clear_icon_cache();
 }
 
@@ -197,18 +196,20 @@ pub fn load_image_file_pixmap(image_path: &str, size: u32) -> Option<Pixmap> {
     load_custom_image(image_path, size)
 }
 
+fn is_png(path: &str) -> bool {
+    let mut header = [0u8; 8];
+    std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+        .is_ok()
+        && header == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+}
+
 /// Loads an avatar image (including extensionless PNGs) and center-crops it to fill `size x size`.
 pub fn load_avatar_square(image_path: &str, size: u32) -> Option<Pixmap> {
     if image_path.is_empty() || size == 0 {
         return None;
     }
-    let mut header = [0u8; 8];
-    let is_png = std::fs::File::open(image_path)
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
-        .is_ok()
-        && header == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-
-    let raw = if is_png {
+    let raw = if is_png(image_path) {
         Pixmap::load_png(image_path).ok()?
     } else {
         load_custom_image(image_path, size.max(64))?
@@ -251,18 +252,7 @@ fn cover_crop_square(src: &Pixmap, target: u32) -> Option<Pixmap> {
     }
     let mut out = Pixmap::new(target, target)?;
     let scale = target as f32 / crop as f32;
-    out.draw_pixmap(
-        0,
-        0,
-        cropped.as_ref(),
-        &PixmapPaint {
-            opacity: 1.0,
-            blend_mode: BlendMode::SourceOver,
-            quality: FilterQuality::Bilinear,
-        },
-        Transform::from_scale(scale, scale),
-        None,
-    );
+    draw_scaled(&mut out, &cropped, scale, scale, 0.0, 0.0);
     Some(out)
 }
 
@@ -561,13 +551,7 @@ pub fn render_menubar_tray_icon(
         }
     };
 
-    MENUBAR_ICON_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() >= MAX_MENUBAR_ICON_CACHE {
-            map.clear();
-        }
-        map.insert(key, rendered.clone());
-    });
+    MENUBAR_ICON_CACHE.with(|c| insert_capped(c, MAX_MENUBAR_ICON_CACHE, key, rendered.clone()));
     rendered
 }
 
@@ -583,18 +567,9 @@ pub fn load_custom_menubar_icon(
         return None;
     }
     let key = format!("custom:{}", image_path.to_ascii_lowercase());
-    let raw = if let Some(existing) = ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
-        existing
-    } else {
-        let loaded = Rc::new(load_custom_image(image_path, 128)?);
-        ICON_CACHE.with(|c| {
-            let mut map = c.borrow_mut();
-            if map.len() >= MAX_ICON_CACHE {
-                map.clear();
-            }
-            map.insert(key, Rc::clone(&loaded));
-        });
-        loaded
+    let raw = match cached_icon(&key) {
+        Some(existing) => existing,
+        None => cache_icon(key, Some(load_custom_image(image_path, 128)?), ""),
     };
     let style = if template {
         TrayIconStyle::AutoMono
@@ -664,9 +639,41 @@ fn apps_folder_family_map() -> &'static HashMap<String, String> {
     })
 }
 
+/// The app ID of an installed package that holds exactly one app.
+fn sole_app_of_package(full_name: &str) -> Option<String> {
+    let wide: Vec<u16> = OsStr::new(full_name).encode_wide().chain(Some(0)).collect();
+    // Holds pointers into itself, so it needs their alignment.
+    let mut buf = [0usize; 256];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    let mut count = 0u32;
+    unsafe {
+        let mut package = std::ptr::null_mut();
+        OpenPackageInfoByFullName(PCWSTR(wide.as_ptr()), 0, &mut package).ok().ok()?;
+        let read = GetPackageApplicationIds(
+            package,
+            &mut size,
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut count),
+        );
+        let _ = ClosePackageInfo(package);
+        if read.is_err() || count != 1 {
+            return None;
+        }
+        PCWSTR(buf[0] as *const u16).to_string().ok()
+    }
+}
+
 /// Resolve a `WindowsApps\<PackageFullName>\...` file path to its `shell:AppsFolder\<AUMID>` parsing name.
 pub fn windows_apps_aumid_for_path(path: &str) -> Option<String> {
     let family = windows_apps_package_family(path)?;
+    // Listing every app takes over a second the first time. A package whose one app is called `App`
+    // gets the same answer without it.
+    let full_name = path.split(['\\', '/']).find(|part| {
+        windows_apps_package_family(&format!(r"\WindowsApps\{part}")).as_ref() == Some(&family)
+    });
+    if full_name.and_then(sole_app_of_package).is_some_and(|id| id.ends_with("!App")) {
+        return Some(format!(r"shell:AppsFolder\{family}!App"));
+    }
     let low = family.to_ascii_lowercase();
     if let Some(aumid) = apps_folder_family_map().get(&low) {
         return Some(format!(r"shell:AppsFolder\{aumid}"));
@@ -692,61 +699,98 @@ pub fn downsample_pixmap_area(src: &Pixmap, dst_w: u32, dst_h: u32) -> Option<Pi
     let src_data = src.data();
     let dst_data = dst.data_mut();
 
-    let scale_x = sw as f32 / dst_w as f32;
-    let scale_y = sh as f32 / dst_h as f32;
-
-    for dy in 0..dst_h {
-        let sy0 = dy as f32 * scale_y;
-        let sy1 = (dy + 1) as f32 * scale_y;
-        let iy0 = (sy0.floor() as u32).min(sh - 1);
-        let iy1 = ((sy1.ceil() as u32).saturating_sub(1)).min(sh - 1);
-
-        for dx in 0..dst_w {
-            let sx0 = dx as f32 * scale_x;
-            let sx1 = (dx + 1) as f32 * scale_x;
-            let ix0 = (sx0.floor() as u32).min(sw - 1);
-            let ix1 = ((sx1.ceil() as u32).saturating_sub(1)).min(sw - 1);
-
-            let mut sr = 0.0_f32;
-            let mut sg = 0.0_f32;
-            let mut sb = 0.0_f32;
-            let mut sa = 0.0_f32;
-            let mut total_w = 0.0_f32;
-
-            for sy in iy0..=iy1 {
-                let wy = (sy1.min((sy + 1) as f32) - sy0.max(sy as f32)).max(0.0);
-                if wy == 0.0 {
-                    continue;
-                }
-                let row_off = (sy * sw) as usize;
-                for sx in ix0..=ix1 {
-                    let wx = (sx1.min((sx + 1) as f32) - sx0.max(sx as f32)).max(0.0);
-                    if wx == 0.0 {
-                        continue;
-                    }
-                    let w = wx * wy;
-                    let o = (row_off + sx as usize) * 4;
-                    sr += src_data[o] as f32 * w;
-                    sg += src_data[o + 1] as f32 * w;
-                    sb += src_data[o + 2] as f32 * w;
-                    sa += src_data[o + 3] as f32 * w;
-                    total_w += w;
-                }
+    // Each target column or row covers a few source ones, the outer two only partly.
+    let spans = |src_len: u32, dst_len: u32| -> Vec<(usize, Vec<f32>)> {
+        let scale = src_len as f32 / dst_len as f32;
+        (0..dst_len)
+            .map(|d| {
+                let (s0, s1) = (d as f32 * scale, (d + 1) as f32 * scale);
+                let first = (s0.floor() as u32).min(src_len - 1);
+                let last = (s1.ceil() as u32).saturating_sub(1).min(src_len - 1);
+                let weights = (first..=last)
+                    .map(|s| (s1.min((s + 1) as f32) - s0.max(s as f32)).max(0.0))
+                    .collect();
+                (first as usize, weights)
+            })
+            .collect()
+    };
+    let cols = spans(sw, dst_w);
+    let rows = spans(sh, dst_h);
+    let out_rows = dst_data.chunks_exact_mut(dst_w as usize * 4);
+    let mut squashed = vec![0.0_f32; sw as usize * 4];
+    for ((y0, wys), out_row) in rows.iter().zip(out_rows) {
+        // Squash the source rows into one first, so each pixel only sums across it.
+        squashed.fill(0.0);
+        for (wy, row) in wys.iter().zip(src_data.chunks_exact(sw as usize * 4).skip(*y0)) {
+            for (sum, v) in squashed.iter_mut().zip(row) {
+                *sum += *v as f32 * wy;
             }
-
-            let out_off = ((dy * dst_w + dx) * 4) as usize;
+        }
+        let total_wy: f32 = wys.iter().sum();
+        for ((x0, wxs), out) in cols.iter().zip(out_row.as_chunks_mut::<4>().0) {
+            let mut sum = [0.0_f32; 4];
+            let mut total_w = 0.0_f32;
+            for (wx, px) in wxs.iter().zip(&squashed.as_chunks::<4>().0[*x0..]) {
+                for (sum, v) in sum.iter_mut().zip(px) {
+                    *sum += v * wx;
+                }
+                total_w += wx * total_wy;
+            }
             if total_w > 0.0 {
-                let a = (sa / total_w).round().clamp(0.0, 255.0) as u8;
-                let a_f = a as f32;
-                dst_data[out_off] = (sr / total_w).round().clamp(0.0, a_f) as u8;
-                dst_data[out_off + 1] = (sg / total_w).round().clamp(0.0, a_f) as u8;
-                dst_data[out_off + 2] = (sb / total_w).round().clamp(0.0, a_f) as u8;
-                dst_data[out_off + 3] = a;
+                let inv_w = 1.0 / total_w;
+                let [r, g, b, a] = sum.map(|v| (v * inv_w + 0.5) as i32 as u8);
+                *out = [r.min(a), g.min(a), b.min(a), a];
             }
         }
     }
 
     Some(dst)
+}
+
+/// Draws `src` over `dst`, scaled by `(sx, sy)` with its top-left at `(tx, ty)`. The same picture as
+/// tiny-skia's bilinear `draw_pixmap` to within 1/255, but many times faster.
+pub fn draw_scaled(dst: &mut Pixmap, src: &Pixmap, sx: f32, sy: f32, tx: f32, ty: f32) {
+    if sx == 1.0 && sy == 1.0 {
+        // Unscaled icons are copied to whole pixels instead.
+        let ts = Transform::from_translate(tx, ty);
+        dst.draw_pixmap(0, 0, src.as_ref(), &PixmapPaint::default(), ts, None);
+        return;
+    }
+    // For each target pixel: its two source pixels and how far it leans to the second.
+    let taps = |scale: f32, offset: f32, src_len: u32, dst_len: u32| -> (usize, Vec<(usize, usize, f32)>) {
+        let edge = |v: f32| (((v * 64.0) as i32 + 32) >> 6).clamp(0, dst_len as i32) as usize;
+        let (first, end) = (edge(offset), edge(offset + src_len as f32 * scale));
+        let max = src_len as usize - 1;
+        let taps = (first..end)
+            .map(|d| {
+                let s = (d as f32 + 0.5) / scale - offset / scale;
+                let next = s + 0.5;
+                let lean = next - next.floor();
+                (((s - 0.5).max(0.0) as usize).min(max), (next.max(0.0) as usize).min(max), lean)
+            })
+            .collect();
+        (first, taps)
+    };
+    let (x0, cols) = taps(sx, tx, src.width(), dst.width());
+    let (y0, rows) = taps(sy, ty, src.height(), dst.height());
+    let (sw, dw) = (src.width() as usize * 4, dst.width() as usize * 4);
+    let mut between = vec![[0.0_f32; 4]; src.width() as usize];
+    for (y, (top, bottom, fy)) in rows.iter().enumerate() {
+        let (top, bottom) = (&src.data()[top * sw..][..sw], &src.data()[bottom * sw..][..sw]);
+        for ((v, t), b) in between.as_flattened_mut().iter_mut().zip(top).zip(bottom) {
+            *v = *t as f32 * (1.0 - fy) + *b as f32 * fy;
+        }
+        let out_row = dst.data_mut()[(y0 + y) * dw + x0 * 4..].as_chunks_mut::<4>().0;
+        for ((l, r, fx), out) in cols.iter().zip(out_row) {
+            let (l, r) = (between[*l], between[*r]);
+            if l[3] + r[3] == 0.0 {
+                continue;
+            }
+            let px: [f32; 4] = std::array::from_fn(|i| l[i] * (1.0 - fx) + r[i] * fx);
+            let inv = 1.0 - px[3] * (1.0 / 255.0);
+            *out = std::array::from_fn(|i| (px[i] + out[i] as f32 * inv + 0.5).min(255.0) as i32 as u8);
+        }
+    }
 }
 
 fn fit_pixmap_square(src: &Pixmap, target: u32) -> Option<Pixmap> {
@@ -781,19 +825,8 @@ fn fit_pixmap_square(src: &Pixmap, target: u32) -> Option<Pixmap> {
             None,
         );
     } else {
-        out.draw_pixmap(
-            0,
-            0,
-            src.as_ref(),
-            &PixmapPaint {
-                opacity: 1.0,
-                blend_mode: BlendMode::SourceOver,
-                quality: FilterQuality::Bilinear,
-            },
-            Transform::from_scale(dw as f32 / sw as f32, dh as f32 / sh as f32)
-                .post_translate(ox as f32, oy as f32),
-            None,
-        );
+        let (sx, sy) = (dw as f32 / sw as f32, dh as f32 / sh as f32);
+        draw_scaled(&mut out, src, sx, sy, ox as f32, oy as f32);
     }
     Some(out)
 }
@@ -810,10 +843,7 @@ pub fn load_image_preview(path: &str, max_dim: u32) -> Option<Pixmap> {
     ) {
         return Some(pm);
     }
-    let mut header = [0u8; 8];
-    let mut file = std::fs::File::open(path).ok()?;
-    std::io::Read::read_exact(&mut file, &mut header).ok()?;
-    if header == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+    if is_png(path) {
         return Pixmap::load_png(path).ok();
     }
     None
@@ -993,6 +1023,65 @@ pub fn make_fallback_icon(name: &str, size: u32) -> Pixmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn noise(w: u32, h: u32) -> Pixmap {
+        let mut pm = Pixmap::new(w, h).unwrap();
+        for (i, px) in pm.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let v = (i as u32).wrapping_mul(2_654_435_761);
+            let a = if v >> 30 == 0 { 0 } else { (v >> 22) as u8 };
+            *px = [(v >> 8) as u8 % (a | 1), (v >> 14) as u8 % (a | 1), a / 2, a];
+        }
+        pm
+    }
+
+    #[test]
+    fn downsample_matches_plain_averaging() {
+        let src = noise(61, 47);
+        let (dw, dh) = (24, 19);
+        let out = downsample_pixmap_area(&src, dw, dh).unwrap();
+        let (kx, ky) = (61.0 / dw as f64, 47.0 / dh as f64);
+        let part = |d: u32, k: f64, s: u32| {
+            ((d + 1) as f64 * k).min((s + 1) as f64) - (d as f64 * k).max(s as f64)
+        };
+        for (i, got) in out.data().iter().enumerate() {
+            let (x, y, c) = (i as u32 / 4 % dw, i as u32 / 4 / dw, i % 4);
+            let mut sum = 0.0;
+            for (j, px) in src.data().as_chunks::<4>().0.iter().enumerate() {
+                let (wx, wy) = (part(x, kx, j as u32 % 61), part(y, ky, j as u32 / 61));
+                sum += wx.max(0.0) * wy.max(0.0) * px[c] as f64;
+            }
+            assert!((sum / (kx * ky) - *got as f64).abs() < 0.501, "{x} {y} {c}");
+        }
+    }
+
+    #[test]
+    fn draw_scaled_matches_tiny_skia() {
+        let src = noise(64, 48);
+        for (s, x, y) in [(0.8, 10.3, 5.7), (1.37, -20.4, 60.2), (0.55, 100.5, -7.25), (1.0, 3.6, 4.0)] {
+            let mut fast = noise(130, 90);
+            let mut plain = fast.clone();
+            draw_scaled(&mut fast, &src, s, s, x, y);
+            let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
+            let ts = Transform::from_scale(s, s).post_translate(x, y);
+            plain.draw_pixmap(0, 0, src.as_ref(), &paint, ts, None);
+            let worst = fast.data().iter().zip(plain.data()).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(1), "{s} {x} {y}: off by {worst:?}");
+        }
+    }
+
+    #[test]
+    fn clear_cache_keeps_only_unchanged_icons() {
+        let path = std::env::temp_dir().join("sapling_clear_cache_test.png");
+        noise(8, 8).save_png(&path).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let get = || get_custom_icon_rc(&path, "", "x");
+        let first = get();
+        clear_cache();
+        assert!(Rc::ptr_eq(&first, &get()));
+        std::fs::remove_file(&path).unwrap();
+        clear_cache();
+        assert!(!Rc::ptr_eq(&first, &get()));
+    }
 
     #[test]
     fn downsample_preserves_solid_and_premultiplied_invariants() {

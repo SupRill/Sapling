@@ -3,9 +3,10 @@ use crate::config::Config;
 use crate::gfx::layered::{dip, primary_monitor_info, LayeredWindow};
 use crate::gfx::shapes::{fill_path, rounded_rect, stroke_path, stroke_path_round};
 use crate::gfx::text::{draw_text, fit_ellipsis, measure, FontKind};
+use crate::msg::WM_MOUSELEAVE;
 use crate::theme::{self, Palette};
 use std::cell::RefCell;
-use tiny_skia::{BlendMode, Color, PathBuilder, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{Color, PathBuilder, Pixmap, PixmapPaint, Transform};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
@@ -23,8 +24,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, LoadCursorW, SetCursor, ShowWindow, HTCLIENT, IDC_ARROW, IDC_HAND, SW_HIDE,
     WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR,
 };
-
-const WM_MOUSELEAVE: u32 = 0x02A3;
 
 struct SystemSpecs {
     computer_name: String,
@@ -91,9 +90,7 @@ pub fn show(cfg: &Config, do_activate: bool) {
 
     let hwnd = ABOUT.with(|a| {
         let mut guard = a.borrow_mut();
-        let Some(s) = guard.as_mut() else {
-            return None;
-        };
+        let s = guard.as_mut()?;
         let (ml, mt, mw, mh, scale) = primary_monitor_info();
         s.scale = scale;
         s.palette = theme::current_palette(&cfg.theme);
@@ -138,9 +135,7 @@ pub fn show_sapling(cfg: &Config, do_activate: bool) {
 
     let hwnd = ABOUT_SAPLING.with(|a| {
         let mut guard = a.borrow_mut();
-        let Some(s) = guard.as_mut() else {
-            return None;
-        };
+        let s = guard.as_mut()?;
         let (ml, mt, mw, mh, scale) = primary_monitor_info();
         s.scale = scale;
         s.palette = theme::current_palette(&cfg.theme);
@@ -184,6 +179,37 @@ pub fn destroy() {
     ABOUT_SAPLING.with(|a| {
         *a.borrow_mut() = None;
     });
+}
+
+fn hide_pc(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    ABOUT.with(|a| {
+        if let Ok(mut g) = a.try_borrow_mut() {
+            if let Some(s) = g.as_mut() {
+                s.win.release_surface();
+            }
+        }
+    });
+}
+
+fn hide_sapling(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    ABOUT_SAPLING.with(|a| {
+        if let Ok(mut g) = a.try_borrow_mut() {
+            if let Some(s) = g.as_mut() {
+                s.win.release_surface();
+            }
+        }
+    });
+}
+
+fn draw_centered(pm: &mut Pixmap, text: &str, y: f32, px: f32, kind: FontKind, color: Color) {
+    let (tw, _) = measure(text, px, kind);
+    draw_text(pm, text, (pm.width() as f32 - tw) * 0.5, y, px, kind, color);
 }
 
 impl AboutSaplingState {
@@ -261,50 +287,20 @@ impl AboutSaplingState {
                 ((wf - icon_sz) * 0.5).round() as i32,
                 (92.0 * s).round() as i32,
                 logo_pm.as_ref(),
-                &PixmapPaint {
-                    blend_mode: BlendMode::SourceOver,
-                    ..PixmapPaint::default()
-                },
+                &PixmapPaint::default(),
                 Transform::identity(),
                 None,
             );
         }
 
         let name = "Sapling";
-        let (nw, _) = measure(name, 19.0 * s, FontKind::Bold);
-        draw_text(
-            &mut pm,
-            name,
-            (wf - nw) * 0.5,
-            186.0 * s,
-            19.0 * s,
-            FontKind::Bold,
-            self.palette.text,
-        );
+        draw_centered(&mut pm, name, 186.0 * s, 19.0 * s, FontKind::Bold, self.palette.text);
 
         let ver = concat!("Version ", env!("CARGO_PKG_VERSION"));
-        let (vw, _) = measure(ver, 13.5 * s, FontKind::Regular);
-        draw_text(
-            &mut pm,
-            ver,
-            (wf - vw) * 0.5,
-            218.0 * s,
-            13.5 * s,
-            FontKind::Regular,
-            self.palette.text_dim,
-        );
+        draw_centered(&mut pm, ver, 218.0 * s, 13.5 * s, FontKind::Regular, self.palette.text_dim);
 
         let copy = "Based on Canopy © 2026 ChrisZo11";
-        let (cw_txt, _) = measure(copy, 12.5 * s, FontKind::Regular);
-        draw_text(
-            &mut pm,
-            copy,
-            (wf - cw_txt) * 0.5,
-            252.0 * s,
-            12.5 * s,
-            FontKind::Regular,
-            self.palette.text_dim,
-        );
+        draw_centered(&mut pm, copy, 252.0 * s, 12.5 * s, FontKind::Regular, self.palette.text_dim);
 
         self.win.present(self.win_x, self.win_y, &pm);
     }
@@ -383,40 +379,19 @@ unsafe extern "system" fn about_sapling_wndproc(
                     .unwrap_or(false)
             });
             if close {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                ABOUT_SAPLING.with(|a| {
-                    if let Ok(mut g) = a.try_borrow_mut() {
-                        if let Some(s) = g.as_mut() {
-                            s.win.release_surface();
-                        }
-                    }
-                });
+                hide_sapling(hwnd);
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                ABOUT_SAPLING.with(|a| {
-                    if let Ok(mut g) = a.try_borrow_mut() {
-                        if let Some(s) = g.as_mut() {
-                            s.win.release_surface();
-                        }
-                    }
-                });
+                hide_sapling(hwnd);
             }
             LRESULT(0)
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                ABOUT_SAPLING.with(|a| {
-                    if let Ok(mut g) = a.try_borrow_mut() {
-                        if let Some(s) = g.as_mut() {
-                            s.win.release_surface();
-                        }
-                    }
-                });
+                hide_sapling(hwnd);
             }
             LRESULT(0)
         }
@@ -456,7 +431,7 @@ impl AboutState {
             Color::from_rgba8(94, 92, 230, 255),
             self.palette.accent,
         ];
-        for idx in 0..4 {
+        for (idx, color) in colors.into_iter().enumerate() {
             let col = (idx % 2) as f32;
             let row = (idx / 2) as f32;
             if let Some(p) = rounded_rect(
@@ -466,34 +441,16 @@ impl AboutState {
                 sq,
                 4.0 * s,
             ) {
-                fill_path(&mut pm, &p, colors[idx]);
+                fill_path(&mut pm, &p, color);
             }
         }
 
         // Title & OS subtitle
         let title = fit_ellipsis(&self.specs.computer_name, 20.0 * s, FontKind::Bold, wf - 40.0 * s);
-        let (tw, _) = measure(&title, 20.0 * s, FontKind::Bold);
-        draw_text(
-            &mut pm,
-            &title,
-            (wf - tw) * 0.5,
-            100.0 * s,
-            20.0 * s,
-            FontKind::Bold,
-            self.palette.text,
-        );
+        draw_centered(&mut pm, &title, 100.0 * s, 20.0 * s, FontKind::Bold, self.palette.text);
 
         let sub = fit_ellipsis(&self.specs.model, 12.0 * s, FontKind::Regular, wf - 40.0 * s);
-        let (sw, _) = measure(&sub, 12.0 * s, FontKind::Regular);
-        draw_text(
-            &mut pm,
-            &sub,
-            (wf - sw) * 0.5,
-            128.0 * s,
-            12.0 * s,
-            FontKind::Regular,
-            self.palette.text_dim,
-        );
+        draw_centered(&mut pm, &sub, 128.0 * s, 12.0 * s, FontKind::Regular, self.palette.text_dim);
 
         // Divider
         if let Some(div) = rounded_rect(24.0 * s, 160.0 * s, wf - 48.0 * s, 1.0 * s, 0.5) {
@@ -537,16 +494,7 @@ impl AboutState {
         }
 
         let hint = "Press Esc or click outside to close";
-        let (hw, _) = measure(hint, 11.0 * s, FontKind::Regular);
-        draw_text(
-            &mut pm,
-            hint,
-            (wf - hw) * 0.5,
-            hf - 32.0 * s,
-            11.0 * s,
-            FontKind::Regular,
-            self.palette.text_dim,
-        );
+        draw_centered(&mut pm, hint, hf - 32.0 * s, 11.0 * s, FontKind::Regular, self.palette.text_dim);
 
         self.win.present(self.win_x, self.win_y, &pm);
     }
@@ -561,27 +509,13 @@ unsafe extern "system" fn about_wndproc(
     match msg {
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                ABOUT.with(|a| {
-                    if let Ok(mut g) = a.try_borrow_mut() {
-                        if let Some(s) = g.as_mut() {
-                            s.win.release_surface();
-                        }
-                    }
-                });
+                hide_pc(hwnd);
             }
             LRESULT(0)
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                ABOUT.with(|a| {
-                    if let Ok(mut g) = a.try_borrow_mut() {
-                        if let Some(s) = g.as_mut() {
-                            s.win.release_surface();
-                        }
-                    }
-                });
+                hide_pc(hwnd);
             }
             LRESULT(0)
         }

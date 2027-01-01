@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::w;
@@ -69,19 +69,11 @@ struct HistoryFile {
     counts: HashMap<String, u32>,
 }
 
-static APPS: OnceLock<Arc<Mutex<Vec<AppEntry>>>> = OnceLock::new();
-static PENDING: OnceLock<Arc<Mutex<Vec<AppEntry>>>> = OnceLock::new();
-static LAST_INDEX: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static APPS: Mutex<Vec<AppEntry>> = Mutex::new(Vec::new());
+static PENDING: Mutex<Vec<AppEntry>> = Mutex::new(Vec::new());
+static LAST_INDEX: Mutex<Option<Instant>> = Mutex::new(None);
 static INDEXING: AtomicBool = AtomicBool::new(false);
 static HISTORY: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
-
-fn apps_arc() -> &'static Arc<Mutex<Vec<AppEntry>>> {
-    APPS.get_or_init(|| Arc::new(Mutex::new(Vec::new())))
-}
-
-fn pending_arc() -> &'static Arc<Mutex<Vec<AppEntry>>> {
-    PENDING.get_or_init(|| Arc::new(Mutex::new(Vec::new())))
-}
 
 fn history_lock() -> &'static Mutex<HashMap<String, u32>> {
     HISTORY.get_or_init(|| Mutex::new(load_history()))
@@ -141,20 +133,24 @@ fn boost(total: u32, for_query: u32) -> i64 {
     total.min(5) as i64 * 6 + for_query.min(3) as i64 * 50
 }
 
+/// Runs `f` on the indexed apps without copying them.
+pub fn with_apps(f: impl FnOnce(&[AppEntry])) {
+    if let Ok(apps) = APPS.lock() {
+        f(&apps);
+    }
+}
+
 pub fn apps_snapshot() -> Vec<AppEntry> {
-    apps_arc()
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default()
+    APPS.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
 pub fn on_index_ready() {
-    if let (Ok(mut pend), Ok(mut main)) = (pending_arc().lock(), apps_arc().lock()) {
+    if let (Ok(mut pend), Ok(mut main)) = (PENDING.lock(), APPS.lock()) {
         if !pend.is_empty() {
             *main = std::mem::take(&mut *pend);
         }
     }
-    if let Ok(mut ts) = LAST_INDEX.get_or_init(|| Mutex::new(None)).lock() {
+    if let Ok(mut ts) = LAST_INDEX.lock() {
         *ts = Some(Instant::now());
     }
     INDEXING.store(false, Ordering::Release);
@@ -162,7 +158,6 @@ pub fn on_index_ready() {
 
 pub fn refresh_if_stale(core_hwnd: HWND) {
     let stale = LAST_INDEX
-        .get_or_init(|| Mutex::new(None))
         .lock()
         .ok()
         .map(|g| match *g {
@@ -198,14 +193,13 @@ pub fn start_index(core_hwnd: HWND) {
         return;
     }
     let core_raw = core_hwnd.0 as isize;
-    let pend = Arc::clone(pending_arc());
 
     if let Err(e) = thread::Builder::new()
         .name("appindex".into())
         .spawn(move || {
             let mut guard = IndexingGuard(true);
             let entries = unsafe { enumerate_apps_folder() };
-            if let Ok(mut pg) = pend.lock() {
+            if let Ok(mut pg) = PENDING.lock() {
                 *pg = entries;
             }
             let hwnd = HWND(core_raw as *mut core::ffi::c_void);
@@ -251,7 +245,7 @@ unsafe fn enumerate_apps_folder() -> Vec<AppEntry> {
         }
     }
 
-    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
     out
 }
 

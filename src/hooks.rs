@@ -46,15 +46,20 @@ static ALT_MASKED: AtomicBool = AtomicBool::new(false);
 static WIN_MASKED: AtomicBool = AtomicBool::new(false);
 static WIN_BARE: AtomicBool = AtomicBool::new(false);
 
-/// Sends a harmless reserved virtual key (`0xE8`) tagged with `INJECT_MAGIC`
+/// Sends a harmless reserved virtual key (`0xE8`)
 /// so Windows masks Win/Alt menu activation or refreshes the caller's input lock.
 pub(crate) fn inject_dummy_key() {
+    tap_key(VIRTUAL_KEY(0xE8));
+}
+
+/// Presses and releases `vk`, tagged with `INJECT_MAGIC` so our own hook ignores it.
+pub(crate) fn tap_key(vk: VIRTUAL_KEY) {
     let inputs = [
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0xE8),
+                    wVk: vk,
                     wScan: 0,
                     dwFlags: Default::default(),
                     time: 0,
@@ -66,7 +71,7 @@ pub(crate) fn inject_dummy_key() {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0xE8),
+                    wVk: vk,
                     wScan: 0,
                     dwFlags: KEYEVENTF_KEYUP,
                     time: 0,
@@ -209,13 +214,11 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             if WIN_KEY_SPOTLIGHT.load(Ordering::Relaxed) && !alt_down() && !ctrl_down() && !shift_down() {
                 WIN_BARE.store(true, Ordering::Relaxed);
             }
-        } else if is_up {
-            if !win_down() {
-                WIN_MASKED.store(false, Ordering::Relaxed);
-                if WIN_BARE.swap(false, Ordering::AcqRel) && WIN_KEY_SPOTLIGHT.load(Ordering::Relaxed) {
-                    inject_dummy_key();
-                    post_core(WM_APP_TOGGLE_SPOTLIGHT);
-                }
+        } else if is_up && !win_down() {
+            WIN_MASKED.store(false, Ordering::Relaxed);
+            if WIN_BARE.swap(false, Ordering::AcqRel) && WIN_KEY_SPOTLIGHT.load(Ordering::Relaxed) {
+                inject_dummy_key();
+                post_core(WM_APP_TOGGLE_SPOTLIGHT);
             }
         }
         return CallNextHookEx(None, code, wparam, lparam);
@@ -223,9 +226,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
 
     if is_down {
         WIN_BARE.store(false, Ordering::Relaxed);
-    }
 
-    if is_down {
         // Volume keys: trigger notch HUD while letting Windows handle the key normally
         if vk == VK_VOLUME_UP.0 || vk == VK_VOLUME_DOWN.0 || vk == VK_VOLUME_MUTE.0 {
             post_core(WM_APP_NOTCH_VOLUME_HUD);

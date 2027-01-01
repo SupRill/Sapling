@@ -1,6 +1,6 @@
 [package]
 name = "sapling"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Sapling — a macOS-style dock, menu bar and notch for Windows 11, based on Canopy by ChrisZo11"
 license = "MIT"

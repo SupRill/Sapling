@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
@@ -93,7 +93,7 @@ pub fn set_enabled(enable: bool) -> Result<(), String> {
         } else {
             let del_res = RegDeleteValueW(hkey, VALUE_NAME);
             let _ = RegDeleteValueW(hkey, LEGACY_VALUE_NAME);
-            if del_res.is_ok() || del_res == WIN32_ERROR(ERROR_FILE_NOT_FOUND.0) {
+            if del_res.is_ok() || del_res == ERROR_FILE_NOT_FOUND {
                 Ok(())
             } else {
                 Err(format!("Failed to remove startup entry: {:?}", del_res))

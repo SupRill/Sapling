@@ -1,6 +1,7 @@
 use crate::activate;
 use crate::appindex::{self, SETTINGS_PAGES};
 use crate::config::Config;
+use crate::dock;
 use crate::gfx::icons;
 use crate::gfx::layered::{dip, primary_monitor_info, LayeredWindow};
 use crate::gfx::shapes::{circle, fill_path, rounded_rect, stroke_path};
@@ -9,9 +10,11 @@ use crate::theme::{self, Palette};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::Mutex;
 use tiny_skia::{Color, FilterQuality, PathBuilder, Pixmap, PixmapPaint, Transform};
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
@@ -29,6 +32,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const TIMER_CARET: usize = 30;
 const CF_UNICODETEXT: u32 = 13;
+/// Posted to Spotlight once `LOADED_ICONS` has something for it.
+const WM_ICONS_LOADED: u32 = 0x0400; // WM_USER
+const MAX_ICONS: usize = 48;
+
+/// App icons read on a thread, by parsing name.
+static LOADED_ICONS: Mutex<Vec<(String, Pixmap)>> = Mutex::new(Vec::new());
 
 #[derive(Clone)]
 enum ResultKind {
@@ -52,23 +61,27 @@ struct SpotlightState {
     cfg: Config,
     palette: Palette,
     scale: f32,
-    mon_left: i32,
-    mon_top: i32,
-    mon_w: i32,
-    mon_h: i32,
-    win_x: i32,
-    win_y: i32,
-    win_w: i32,
-    win_h: i32,
     query: String,
     results: Vec<SearchResult>,
     selected: usize,
     caret_on: bool,
     matcher: SkimMatcherV2,
+    /// App icons by parsing name; `None` while one is loading.
+    icons: HashMap<String, Option<Pixmap>>,
 }
 
 thread_local! {
     static SPOTLIGHT: RefCell<Option<SpotlightState>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on Spotlight, or returns the default if it is missing or already borrowed.
+fn with_spotlight<R: Default>(f: impl FnOnce(&mut SpotlightState) -> R) -> R {
+    SPOTLIGHT.with(|sp| {
+        sp.try_borrow_mut()
+            .ok()
+            .and_then(|mut guard| guard.as_mut().map(f))
+            .unwrap_or_default()
+    })
 }
 
 pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
@@ -78,7 +91,7 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
         true,
         Some(spotlight_wndproc),
     )?;
-    let (mon_left, mon_top, mon_w, mon_h, scale) = primary_monitor_info();
+    let (.., scale) = primary_monitor_info();
     SPOTLIGHT.with(|sp| {
         *sp.borrow_mut() = Some(SpotlightState {
             win,
@@ -86,19 +99,12 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
             cfg: cfg.clone(),
             palette: theme::current_palette(&cfg.theme),
             scale,
-            mon_left,
-            mon_top,
-            mon_w,
-            mon_h,
-            win_x: 0,
-            win_y: 0,
-            win_w: 1,
-            win_h: 1,
             query: String::new(),
             results: Vec::new(),
             selected: 0,
             caret_on: true,
             matcher: SkimMatcherV2::default(),
+            icons: HashMap::new(),
         });
     });
     Ok(())
@@ -129,17 +135,13 @@ pub fn toggle() {
     } else {
         crate::flyout::hide();
         appindex::refresh_if_stale(core_hwnd);
-        SPOTLIGHT.with(|sp| {
-            if let Ok(mut guard) = sp.try_borrow_mut() {
-                if let Some(s) = guard.as_mut() {
-                    s.palette = theme::current_palette(&s.cfg.theme);
-                    s.query.clear();
-                    s.selected = 0;
-                    s.caret_on = true;
-                    s.recompute_results();
-                    s.render();
-                }
-            }
+        with_spotlight(|s| {
+            s.palette = theme::current_palette(&s.cfg.theme);
+            s.query.clear();
+            s.selected = 0;
+            s.caret_on = true;
+            s.recompute_results();
+            s.render();
         });
         unsafe {
             let _ = SetTimer(hwnd, TIMER_CARET, 530, None);
@@ -149,11 +151,7 @@ pub fn toggle() {
 }
 
 pub fn show_demo() {
-    let hwnd = SPOTLIGHT.with(|sp| {
-        let Ok(mut guard) = sp.try_borrow_mut() else {
-            return None;
-        };
-        let s = guard.as_mut()?;
+    let hwnd = with_spotlight(|s| {
         s.palette = theme::current_palette(&s.cfg.theme);
         s.query = "term".to_string();
         s.selected = 0;
@@ -168,11 +166,7 @@ pub fn show_demo() {
 }
 
 pub fn hide() {
-    let hwnd = SPOTLIGHT.with(|sp| {
-        let Ok(mut guard) = sp.try_borrow_mut() else {
-            return None;
-        };
-        let s = guard.as_mut()?;
+    let hwnd = with_spotlight(|s| {
         s.win.release_surface();
         Some(s.win.hwnd)
     });
@@ -185,30 +179,33 @@ pub fn hide() {
     }
 }
 
+fn on_icons_loaded() {
+    let done = LOADED_ICONS.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
+    with_spotlight(|s| {
+        s.icons.extend(done.into_iter().map(|(k, pm)| (k, Some(pm))));
+        if unsafe { IsWindowVisible(s.win.hwnd).as_bool() } {
+            s.render();
+        }
+    });
+}
+
 pub fn on_index_ready() {
-    SPOTLIGHT.with(|sp| {
-        if let Ok(mut guard) = sp.try_borrow_mut() {
-            if let Some(s) = guard.as_mut() {
-                let vis = unsafe { IsWindowVisible(s.win.hwnd).as_bool() };
-                if vis {
-                    s.recompute_results();
-                    s.render();
-                }
-            }
+    with_spotlight(|s| {
+        let vis = unsafe { IsWindowVisible(s.win.hwnd).as_bool() };
+        if vis {
+            s.recompute_results();
+            s.render();
         }
     });
 }
 
 pub fn on_theme_changed(cfg: &Config) {
-    SPOTLIGHT.with(|sp| {
-        if let Ok(mut guard) = sp.try_borrow_mut() {
-            if let Some(s) = guard.as_mut() {
-                s.cfg = cfg.clone();
-                s.palette = theme::current_palette(&cfg.theme);
-                if unsafe { IsWindowVisible(s.win.hwnd).as_bool() } {
-                    s.render();
-                }
-            }
+    with_spotlight(|s| {
+        s.cfg = cfg.clone();
+        s.palette = theme::current_palette(&cfg.theme);
+        s.icons.retain(|_, pm| pm.is_none());
+        if unsafe { IsWindowVisible(s.win.hwnd).as_bool() } {
+            s.render();
         }
     });
 }
@@ -248,19 +245,21 @@ impl SpotlightState {
 
         // Fuzzy match apps + settings, boosted by launch history
         let mut matches: Vec<SearchResult> = Vec::new();
-        for app in appindex::apps_snapshot() {
-            if let Some(sc) = self.matcher.fuzzy_match(&app.name, q) {
-                let boost = appindex::launch_boost(&app.name, q);
-                matches.push(SearchResult {
-                    title: app.name,
-                    kind_label: "Application",
-                    kind: ResultKind::Application {
-                        parsing: app.parsing,
-                    },
-                    score: sc + boost,
-                });
+        appindex::with_apps(|apps| {
+            for app in apps {
+                if let Some(sc) = self.matcher.fuzzy_match(&app.name, q) {
+                    let boost = appindex::launch_boost(&app.name, q);
+                    matches.push(SearchResult {
+                        title: app.name.clone(),
+                        kind_label: "Application",
+                        kind: ResultKind::Application {
+                            parsing: app.parsing.clone(),
+                        },
+                        score: sc + boost,
+                    });
+                }
             }
-        }
+        });
         for page in SETTINGS_PAGES {
             if let Some(sc) = self.matcher.fuzzy_match(page.name, q) {
                 let boost = appindex::launch_boost(page.name, q);
@@ -274,7 +273,7 @@ impl SpotlightState {
                 });
             }
         }
-        matches.sort_by(|a, b| b.score.cmp(&a.score));
+        matches.sort_by_key(|m| std::cmp::Reverse(m.score));
         matches.truncate(6);
         self.results.extend(matches);
 
@@ -293,12 +292,49 @@ impl SpotlightState {
         }
     }
 
+    /// Reads the icons of the listed apps on a thread. They are drawn once they arrive.
+    fn load_icons(&mut self) {
+        let mut jobs = Vec::new();
+        for r in &self.results {
+            if let ResultKind::Application { parsing } = &r.kind {
+                if !self.icons.contains_key(parsing) {
+                    jobs.push((parsing.clone(), r.title.clone()));
+                }
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        if self.icons.len() + jobs.len() > MAX_ICONS {
+            let results = &self.results;
+            self.icons.retain(|k, _| {
+                results.iter().any(|r| matches!(&r.kind, ResultKind::Application { parsing } if parsing == k))
+            });
+        }
+        let keys: Vec<String> = jobs.iter().map(|(p, _)| p.clone()).collect();
+        let started = dock::load_on_thread(self.win.hwnd, WM_ICONS_LOADED, &LOADED_ICONS, move || {
+            jobs.into_iter()
+                .map(|(parsing, title)| {
+                    let full_p = if parsing.to_ascii_lowercase().starts_with("shell:")
+                        || Path::new(&parsing).exists()
+                    {
+                        parsing.clone()
+                    } else {
+                        format!(r"shell:AppsFolder\{parsing}")
+                    };
+                    let icon = icons::get_icon(&full_p, &title);
+                    (parsing, icon)
+                })
+                .collect()
+        });
+        if started {
+            self.icons.extend(keys.into_iter().map(|k| (k, None)));
+        }
+    }
+
     fn render(&mut self) {
+        self.load_icons();
         let (ml, mt, mw, mh, scale) = primary_monitor_info();
-        self.mon_left = ml;
-        self.mon_top = mt;
-        self.mon_w = mw;
-        self.mon_h = mh;
         self.scale = scale;
 
         let cap_h = 56.0 * scale;
@@ -309,16 +345,16 @@ impl SpotlightState {
             8.0 * scale
         };
 
-        self.win_w = dip(680.0, scale).min(mw - dip(40.0, scale));
-        self.win_h = (cap_h + self.results.len() as f32 * row_h + pad_bottom).ceil() as i32;
-        self.win_x = ml + (mw - self.win_w) / 2;
-        self.win_y = mt + (mh as f32 * 0.22).round() as i32;
+        let win_w = dip(680.0, scale).min(mw - dip(40.0, scale));
+        let win_h = (cap_h + self.results.len() as f32 * row_h + pad_bottom).ceil() as i32;
+        let win_x = ml + (mw - win_w) / 2;
+        let win_y = mt + (mh as f32 * 0.22).round() as i32;
 
-        let Some(mut pm) = Pixmap::new(self.win_w.max(1) as u32, self.win_h.max(1) as u32) else {
+        let Some(mut pm) = Pixmap::new(win_w.max(1) as u32, win_h.max(1) as u32) else {
             return;
         };
-        let wf = self.win_w as f32;
-        let hf = self.win_h as f32;
+        let wf = win_w as f32;
+        let hf = win_h as f32;
         let radius = 16.0 * scale;
 
         if let Some(bg) = rounded_rect(1.0, 1.0, wf - 2.0, hf - 2.0, radius) {
@@ -337,46 +373,23 @@ impl SpotlightState {
         let text_x = 52.0 * scale;
         let font_px = 20.0 * scale;
         let max_text_w = wf - text_x - 20.0 * scale;
-        if self.query.is_empty() {
-            let (_, th) = measure("Spotlight Search", font_px, FontKind::Regular);
-            draw_text(
-                &mut pm,
-                "Spotlight Search",
-                text_x,
-                (cap_h - th) * 0.5,
-                font_px,
-                FontKind::Regular,
-                self.palette.text_dim,
-            );
-            if self.caret_on {
-                if let Some(cpath) =
-                    rounded_rect(text_x, (cap_h - 24.0 * scale) * 0.5, 2.0 * scale, 24.0 * scale, 1.0)
-                {
-                    fill_path(&mut pm, &cpath, self.palette.accent);
-                }
-            }
+        let (shown, color) = if self.query.is_empty() {
+            ("Spotlight Search".to_string(), self.palette.text_dim)
         } else {
-            let shown = fit_ellipsis(&self.query, font_px, FontKind::Regular, max_text_w);
-            let (tw, th) = measure(&shown, font_px, FontKind::Regular);
-            draw_text(
-                &mut pm,
-                &shown,
-                text_x,
-                (cap_h - th) * 0.5,
-                font_px,
-                FontKind::Regular,
-                self.palette.text,
-            );
-            if self.caret_on {
-                if let Some(cpath) = rounded_rect(
-                    (text_x + tw + 1.0 * scale).min(wf - 18.0 * scale),
-                    (cap_h - 24.0 * scale) * 0.5,
-                    2.0 * scale,
-                    24.0 * scale,
-                    1.0,
-                ) {
-                    fill_path(&mut pm, &cpath, self.palette.accent);
-                }
+            (fit_ellipsis(&self.query, font_px, FontKind::Regular, max_text_w), self.palette.text)
+        };
+        let (tw, th) = measure(&shown, font_px, FontKind::Regular);
+        draw_text(&mut pm, &shown, text_x, (cap_h - th) * 0.5, font_px, FontKind::Regular, color);
+        if self.caret_on {
+            let caret_x = if self.query.is_empty() {
+                text_x
+            } else {
+                (text_x + tw + 1.0 * scale).min(wf - 18.0 * scale)
+            };
+            if let Some(cpath) =
+                rounded_rect(caret_x, (cap_h - 24.0 * scale) * 0.5, 2.0 * scale, 24.0 * scale, 1.0)
+            {
+                fill_path(&mut pm, &cpath, self.palette.accent);
             }
         }
 
@@ -409,29 +422,23 @@ impl SpotlightState {
             let iy = ry + (row_h - icon_sz) * 0.5;
             match &item.kind {
                 ResultKind::Application { parsing } => {
-                    let full_p = if parsing.to_ascii_lowercase().starts_with("shell:")
-                        || Path::new(parsing).exists()
-                    {
-                        parsing.clone()
-                    } else {
-                        format!(r"shell:AppsFolder\{parsing}")
-                    };
-                    let ipm = icons::get_icon(&full_p, &item.title);
-                    let sx = icon_sz / ipm.width() as f32;
-                    let sy = icon_sz / ipm.height() as f32;
-                    let paint = PixmapPaint {
-                        opacity: 1.0,
-                        blend_mode: tiny_skia::BlendMode::SourceOver,
-                        quality: FilterQuality::Bicubic,
-                    };
-                    pm.draw_pixmap(
-                        0,
-                        0,
-                        ipm.as_ref(),
-                        &paint,
-                        Transform::from_scale(sx, sy).post_translate(ix, iy),
-                        None,
-                    );
+                    if let Some(Some(ipm)) = self.icons.get(parsing) {
+                        let sx = icon_sz / ipm.width() as f32;
+                        let sy = icon_sz / ipm.height() as f32;
+                        let paint = PixmapPaint {
+                            opacity: 1.0,
+                            blend_mode: tiny_skia::BlendMode::SourceOver,
+                            quality: FilterQuality::Bicubic,
+                        };
+                        pm.draw_pixmap(
+                            0,
+                            0,
+                            ipm.as_ref(),
+                            &paint,
+                            Transform::from_scale(sx, sy).post_translate(ix, iy),
+                            None,
+                        );
+                    }
                 }
                 ResultKind::Settings { .. } => {
                     draw_badge(&mut pm, ix, iy, icon_sz, Color::from_rgba8(120, 124, 134, 255), "⚙");
@@ -482,7 +489,7 @@ impl SpotlightState {
             );
         }
 
-        self.win.present(self.win_x, self.win_y, &pm);
+        self.win.present(win_x, win_y, &pm);
     }
 }
 
@@ -632,15 +639,15 @@ unsafe extern "system" fn spotlight_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ICONS_LOADED => {
+            on_icons_loaded();
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_CARET {
-                SPOTLIGHT.with(|sp| {
-                    if let Ok(mut guard) = sp.try_borrow_mut() {
-                        if let Some(s) = guard.as_mut() {
-                            s.caret_on = !s.caret_on;
-                            s.render();
-                        }
-                    }
+                with_spotlight(|s| {
+                    s.caret_on = !s.caret_on;
+                    s.render();
                 });
             }
             LRESULT(0)
@@ -655,37 +662,25 @@ unsafe extern "system" fn spotlight_wndproc(
             let code = wparam.0 as u32;
             if let Some(ch) = char::from_u32(code) {
                 if ch == '\x08' {
-                    SPOTLIGHT.with(|sp| {
-                        if let Ok(mut guard) = sp.try_borrow_mut() {
-                            if let Some(s) = guard.as_mut() {
-                                s.query.pop();
-                                s.caret_on = true;
-                                s.recompute_results();
-                                s.render();
-                            }
-                        }
+                    with_spotlight(|s| {
+                        s.query.pop();
+                        s.caret_on = true;
+                        s.recompute_results();
+                        s.render();
                     });
                 } else if ch == '\x7f' {
-                    SPOTLIGHT.with(|sp| {
-                        if let Ok(mut guard) = sp.try_borrow_mut() {
-                            if let Some(s) = guard.as_mut() {
-                                delete_prev_word(&mut s.query);
-                                s.caret_on = true;
-                                s.recompute_results();
-                                s.render();
-                            }
-                        }
+                    with_spotlight(|s| {
+                        delete_prev_word(&mut s.query);
+                        s.caret_on = true;
+                        s.recompute_results();
+                        s.render();
                     });
                 } else if !ch.is_control() {
-                    SPOTLIGHT.with(|sp| {
-                        if let Ok(mut guard) = sp.try_borrow_mut() {
-                            if let Some(s) = guard.as_mut() {
-                                s.query.push(ch);
-                                s.caret_on = true;
-                                s.recompute_results();
-                                s.render();
-                            }
-                        }
+                    with_spotlight(|s| {
+                        s.query.push(ch);
+                        s.caret_on = true;
+                        s.recompute_results();
+                        s.render();
                     });
                 }
             }
@@ -697,29 +692,21 @@ unsafe extern "system" fn spotlight_wndproc(
             if vk == VK_ESCAPE.0 {
                 hide();
             } else if vk == VK_UP.0 {
-                SPOTLIGHT.with(|sp| {
-                    if let Ok(mut guard) = sp.try_borrow_mut() {
-                        if let Some(s) = guard.as_mut() {
-                            if !s.results.is_empty() {
-                                s.selected = if s.selected == 0 {
-                                    s.results.len() - 1
-                                } else {
-                                    s.selected - 1
-                                };
-                                s.render();
-                            }
-                        }
+                with_spotlight(|s| {
+                    if !s.results.is_empty() {
+                        s.selected = if s.selected == 0 {
+                            s.results.len() - 1
+                        } else {
+                            s.selected - 1
+                        };
+                        s.render();
                     }
                 });
             } else if vk == VK_DOWN.0 {
-                SPOTLIGHT.with(|sp| {
-                    if let Ok(mut guard) = sp.try_borrow_mut() {
-                        if let Some(s) = guard.as_mut() {
-                            if !s.results.is_empty() {
-                                s.selected = (s.selected + 1) % s.results.len();
-                                s.render();
-                            }
-                        }
+                with_spotlight(|s| {
+                    if !s.results.is_empty() {
+                        s.selected = (s.selected + 1) % s.results.len();
+                        s.render();
                     }
                 });
             } else if vk == VK_RETURN.0 {
@@ -728,15 +715,11 @@ unsafe extern "system" fn spotlight_wndproc(
                 if let Some(pasted) = read_clipboard_text(hwnd) {
                     let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
                     if !clean.is_empty() {
-                        SPOTLIGHT.with(|sp| {
-                            if let Ok(mut guard) = sp.try_borrow_mut() {
-                                if let Some(s) = guard.as_mut() {
-                                    s.query.push_str(&clean);
-                                    s.caret_on = true;
-                                    s.recompute_results();
-                                    s.render();
-                                }
-                            }
+                        with_spotlight(|s| {
+                            s.query.push_str(&clean);
+                            s.caret_on = true;
+                            s.recompute_results();
+                            s.render();
                         });
                     }
                 }
@@ -745,13 +728,7 @@ unsafe extern "system" fn spotlight_wndproc(
         }
         WM_LBUTTONUP => {
             let my = ((lparam.0 >> 16) as i16) as f32;
-            let clicked = SPOTLIGHT.with(|sp| {
-                let Ok(mut guard) = sp.try_borrow_mut() else {
-                    return false;
-                };
-                let Some(s) = guard.as_mut() else {
-                    return false;
-                };
+            let clicked = with_spotlight(|s| {
                 let cap_h = 56.0 * s.scale;
                 let row_h = 44.0 * s.scale;
                 if my >= cap_h {

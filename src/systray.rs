@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use tiny_skia::Pixmap;
 use windows::core::w;
@@ -22,8 +22,7 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId,
 };
 use windows::Win32::UI::Shell::{
     NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_STATE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -46,9 +45,12 @@ const WM_CONTEXTMENU: u32 = 0x007B;
 const WM_APP_LIMIT: u32 = 0x8000;
 const TIMER_SNAPSHOT_DEBOUNCE: usize = 1;
 const SNAPSHOT_DEBOUNCE_MS: u32 = 300;
+/// Some apps change their tooltip or icon every second; those are saved at most this often.
+const SNAPSHOT_THROTTLE_MS: u32 = 10_000;
 const MAX_DISPLAY_NAME_CHARS: usize = 64;
 
 static CORE_HWND: AtomicIsize = AtomicIsize::new(0);
+static SNAPSHOT_PENDING: AtomicBool = AtomicBool::new(false);
 static PROXY_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static LAST_SELF_BROADCAST_MS: AtomicU64 = AtomicU64::new(0);
@@ -91,22 +93,11 @@ pub enum TrayClickKind {
     Middle,
 }
 
+#[derive(Default)]
 struct SystrayStore {
     icons: Vec<TrayAppIcon>,
-    anchor_rect: RECT,
     last_icon_rect: RECT,
     last_icon_rect_ms: u64,
-}
-
-impl Default for SystrayStore {
-    fn default() -> Self {
-        Self {
-            icons: Vec::new(),
-            anchor_rect: RECT::default(),
-            last_icon_rect: RECT::default(),
-            last_icon_rect_ms: 0,
-        }
-    }
 }
 
 thread_local! {
@@ -152,15 +143,7 @@ pub fn init(core_hwnd: HWND) -> Result<(), String> {
 
         PROXY_HWND.store(proxy_hwnd.0 as isize, Ordering::Release);
 
-        let _ = SetWindowPos(
-            proxy_hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        raise_proxy_topmost();
 
         let notify_cls = w!("TrayNotifyWnd");
         let notify_wc = WNDCLASSEXW {
@@ -200,6 +183,7 @@ pub fn init(core_hwnd: HWND) -> Result<(), String> {
 
 pub fn destroy() {
     let raw = PROXY_HWND.swap(0, Ordering::AcqRel);
+    SNAPSHOT_PENDING.store(false, Ordering::Release);
     if raw != 0 {
         let hwnd = HWND(raw as *mut c_void);
         unsafe {
@@ -210,7 +194,6 @@ pub fn destroy() {
     STORE.with(|s| {
         if let Ok(mut g) = s.try_borrow_mut() {
             g.icons.clear();
-            g.anchor_rect = RECT::default();
             g.last_icon_rect = RECT::default();
             g.last_icon_rect_ms = 0;
         }
@@ -301,7 +284,6 @@ pub fn snapshot() -> Vec<TrayAppIcon> {
     })
 }
 
-#[allow(dead_code)]
 pub fn icon_by_key(key: u64) -> Option<TrayAppIcon> {
     STORE.with(|s| {
         let Ok(g) = s.try_borrow() else {
@@ -362,15 +344,6 @@ pub fn derive_display_name(tooltip: &str, exe_path: Option<&str>) -> String {
     "Tray App".to_string()
 }
 
-#[allow(dead_code)]
-pub fn set_anchor_rect(rect: RECT) {
-    STORE.with(|s| {
-        if let Ok(mut g) = s.try_borrow_mut() {
-            g.anchor_rect = rect;
-        }
-    });
-}
-
 pub fn set_last_icon_rect(rect: RECT) {
     let now = unsafe { GetTickCount64() };
     STORE.with(|s| {
@@ -424,53 +397,33 @@ pub fn send_click(key: u64, kind: TrayClickKind, tile_screen_rect: RECT) -> bool
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
 
-        if version >= 4 {
-            let wp = WPARAM(pack_u16(pt.x, pt.y));
-            let lp = |m: u32| LPARAM(pack_u16(m as i32, uid as i32) as isize);
-            match kind {
-                TrayClickKind::Left => {
-                    let _ = PostMessageW(hwnd, callback_msg, wp, lp(WM_LBUTTONDOWN));
-                    let _ = PostMessageW(hwnd, callback_msg, wp, lp(WM_LBUTTONUP));
-                    let _ = PostMessageW(hwnd, callback_msg, wp, lp(NIN_SELECT));
-                }
-                TrayClickKind::DoubleLeft => {
-                    let _ = PostMessageW(hwnd, callback_msg, wp, lp(WM_LBUTTONDBLCLK));
-                }
-                TrayClickKind::Right => {
-                    let _ = PostMessageW(hwnd, callback_msg, wp, lp(WM_RBUTTONDOWN));
-                    let _ = PostMessageW(hwnd, callback_msg, wp, lp(WM_RBUTTONUP));
-                    let _ = PostMessageW(hwnd, callback_msg, wp, lp(WM_CONTEXTMENU));
-                }
-                TrayClickKind::Middle => {
-                    let _ = PostMessageW(hwnd, callback_msg, wp, lp(WM_MBUTTONDOWN));
-                    let _ = PostMessageW(hwnd, callback_msg, wp, lp(WM_MBUTTONUP));
+        let (wp, lp_hi) = if version >= 4 {
+            (WPARAM(pack_u16(pt.x, pt.y)), uid as i32)
+        } else {
+            (WPARAM(uid as usize), 0)
+        };
+        let post = |m: u32| {
+            let _ = PostMessageW(hwnd, callback_msg, wp, LPARAM(pack_u16(m as i32, lp_hi) as isize));
+        };
+        match kind {
+            TrayClickKind::Left => {
+                post(WM_LBUTTONDOWN);
+                post(WM_LBUTTONUP);
+                if version >= 3 {
+                    post(NIN_SELECT);
                 }
             }
-        } else {
-            let wp = WPARAM(uid as usize);
-            match kind {
-                TrayClickKind::Left => {
-                    let _ = PostMessageW(hwnd, callback_msg, wp, LPARAM(WM_LBUTTONDOWN as isize));
-                    let _ = PostMessageW(hwnd, callback_msg, wp, LPARAM(WM_LBUTTONUP as isize));
-                    if version == 3 {
-                        let _ = PostMessageW(hwnd, callback_msg, wp, LPARAM(NIN_SELECT as isize));
-                    }
+            TrayClickKind::DoubleLeft => post(WM_LBUTTONDBLCLK),
+            TrayClickKind::Right => {
+                post(WM_RBUTTONDOWN);
+                post(WM_RBUTTONUP);
+                if version >= 3 {
+                    post(WM_CONTEXTMENU);
                 }
-                TrayClickKind::DoubleLeft => {
-                    let _ = PostMessageW(hwnd, callback_msg, wp, LPARAM(WM_LBUTTONDBLCLK as isize));
-                }
-                TrayClickKind::Right => {
-                    let _ = PostMessageW(hwnd, callback_msg, wp, LPARAM(WM_RBUTTONDOWN as isize));
-                    let _ = PostMessageW(hwnd, callback_msg, wp, LPARAM(WM_RBUTTONUP as isize));
-                    if version == 3 {
-                        let _ =
-                            PostMessageW(hwnd, callback_msg, wp, LPARAM(WM_CONTEXTMENU as isize));
-                    }
-                }
-                TrayClickKind::Middle => {
-                    let _ = PostMessageW(hwnd, callback_msg, wp, LPARAM(WM_MBUTTONDOWN as isize));
-                    let _ = PostMessageW(hwnd, callback_msg, wp, LPARAM(WM_MBUTTONUP as isize));
-                }
+            }
+            TrayClickKind::Middle => {
+                post(WM_MBUTTONDOWN);
+                post(WM_MBUTTONUP);
             }
         }
     }
@@ -519,7 +472,19 @@ fn schedule_snapshot_write() {
     if raw != 0 {
         let hwnd = HWND(raw as *mut c_void);
         unsafe {
+            SNAPSHOT_PENDING.store(true, Ordering::Release);
             let _ = SetTimer(hwnd, TIMER_SNAPSHOT_DEBOUNCE, SNAPSHOT_DEBOUNCE_MS, None);
+        }
+    }
+}
+
+/// Like `schedule_snapshot_write`, but never delays a write that is already on its way.
+fn schedule_snapshot_write_later() {
+    let raw = PROXY_HWND.load(Ordering::Acquire);
+    if raw != 0 && !SNAPSHOT_PENDING.swap(true, Ordering::AcqRel) {
+        let hwnd = HWND(raw as *mut c_void);
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_SNAPSHOT_DEBOUNCE, SNAPSHOT_THROTTLE_MS, None);
         }
     }
 }
@@ -560,15 +525,8 @@ fn flush_runtime_tray_snapshot() {
 
 fn fnv1a_64_pixmap(pm: &Pixmap) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
-    for b in pm.width().to_le_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    for b in pm.height().to_le_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    for &b in pm.data() {
+    let dims = [pm.width(), pm.height()];
+    for b in dims.into_iter().flat_map(u32::to_le_bytes).chain(pm.data().iter().copied()) {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
@@ -742,33 +700,6 @@ fn is_non_empty_rect(r: RECT) -> bool {
     r.right > r.left && r.bottom > r.top
 }
 
-fn query_exe_path(hwnd: HWND) -> Option<String> {
-    unsafe {
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return None;
-        }
-        let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return None;
-        };
-        let mut buf = [0u16; 512];
-        let mut size = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            proc_h,
-            PROCESS_NAME_WIN32,
-            windows::core::PWSTR(buf.as_mut_ptr()),
-            &mut size,
-        );
-        let _ = windows::Win32::Foundation::CloseHandle(proc_h);
-        if ok.is_ok() && size > 0 {
-            Some(String::from_utf16_lossy(&buf[..size as usize]))
-        } else {
-            None
-        }
-    }
-}
-
 fn exe_icon_for_path(exe_path: Option<&str>, tooltip: &str) -> Pixmap {
     if let Some(path) = exe_path {
         let fallback = if tooltip.is_empty() {
@@ -934,33 +865,43 @@ fn parse_nid(nid: &[u8]) -> Option<ParsedNid> {
     }
 }
 
-fn handle_notify_icon_copydata(bytes: &[u8]) -> bool {
+/// What a tray message changed, as far as the menu bar and the saved tray list can tell.
+#[derive(Debug, PartialEq)]
+enum IconChange {
+    None,
+    /// Only the image, tooltip or name of a known icon.
+    Look,
+    /// An icon came, went, was hidden or shown, or now belongs to another app.
+    List,
+}
+
+fn handle_notify_icon_copydata(bytes: &[u8]) -> IconChange {
     if bytes.len() < 32 {
-        return false;
+        return IconChange::None;
     }
     let Some(magic) = read_u32(bytes, 0) else {
-        return false;
+        return IconChange::None;
     };
     if magic != SHELLTRAYDATA_MAGIC {
-        return false;
+        return IconChange::None;
     }
     let Some(dw_message) = read_u32(bytes, 4) else {
-        return false;
+        return IconChange::None;
     };
     let Some(parsed) = parse_nid(&bytes[8..]) else {
-        return false;
+        return IconChange::None;
     };
 
     if parsed.hwnd.is_invalid() {
-        return false;
+        return IconChange::None;
     }
     let core_raw = CORE_HWND.load(Ordering::Acquire);
     if core_raw != 0 && parsed.hwnd.0 as isize == core_raw {
-        return false;
+        return IconChange::None;
     }
 
     let queried_exe_path = if dw_message == NIM_ADD.0 || dw_message == NIM_MODIFY.0 {
-        query_exe_path(parsed.hwnd)
+        taskbar::process_image_path(parsed.hwnd)
     } else {
         None
     };
@@ -981,9 +922,9 @@ fn handle_notify_icon_copydata(bytes: &[u8]) -> bool {
         && (parsed.flags & NIF_GUID.0) != 0
         && parsed.guid.iter().any(|&b| b != 0);
 
-    let (changed, snapshot_dirty) = STORE.with(|s| {
+    let change = STORE.with(|s| {
         let Ok(mut g) = s.try_borrow_mut() else {
-            return (false, false);
+            return IconChange::None;
         };
 
         let existing_idx = g
@@ -1003,9 +944,9 @@ fn handle_notify_icon_copydata(bytes: &[u8]) -> bool {
         if dw_message == NIM_DELETE.0 {
             if let Some(idx) = existing_idx {
                 g.icons.remove(idx);
-                return (true, true);
+                return IconChange::List;
             }
-            return (false, false);
+            return IconChange::None;
         }
 
         if dw_message == NIM_SETVERSION.0 {
@@ -1013,14 +954,16 @@ fn handle_notify_icon_copydata(bytes: &[u8]) -> bool {
                 if parsed.has_version_field {
                     g.icons[idx].version = parsed.version;
                 }
-                return (true, false);
             }
-            return (false, false);
+            return IconChange::None;
         }
 
         if dw_message == NIM_ADD.0 || dw_message == NIM_MODIFY.0 {
             if let Some(idx) = existing_idx {
                 let item = &mut g.icons[idx];
+                let old_id = (item.app_id.clone(), item.exe_path.clone(), item.hidden);
+                let old_tip = (item.tooltip.clone(), item.display_name.clone());
+                let mut look_changed = false;
                 item.hwnd = parsed.hwnd;
                 item.uid = parsed.uid;
                 if has_guid {
@@ -1058,9 +1001,14 @@ fn handle_notify_icon_copydata(bytes: &[u8]) -> bool {
                     item.hidden = (parsed.state & NIS_HIDDEN.0) != 0;
                 }
                 if let Some(pm) = extracted_pixmap {
+                    look_changed = item.icon != pm;
                     item.icon = pm;
                 }
-                return (true, true);
+                if old_id != (item.app_id.clone(), item.exe_path.clone(), item.hidden) {
+                    return IconChange::List;
+                }
+                look_changed |= old_tip != (item.tooltip.clone(), item.display_name.clone());
+                return if look_changed { IconChange::Look } else { IconChange::None };
             } else {
                 let raw_tip = if (parsed.flags & NIF_TIP.0) != 0 && !parsed.tooltip.is_empty() {
                     Some(parsed.tooltip)
@@ -1103,20 +1051,20 @@ fn handle_notify_icon_copydata(bytes: &[u8]) -> bool {
                     hidden,
                     icon,
                 });
-                return (true, true);
+                return IconChange::List;
             }
         }
 
-        (false, false)
+        IconChange::None
     });
 
-    if snapshot_dirty {
-        schedule_snapshot_write();
+    match change {
+        IconChange::None => return change,
+        IconChange::Look => schedule_snapshot_write_later(),
+        IconChange::List => schedule_snapshot_write(),
     }
-    if changed {
-        notify_updated();
-    }
-    true
+    notify_updated();
+    change
 }
 
 fn handle_get_rect_copydata(bytes: &[u8]) -> Option<LRESULT> {
@@ -1139,8 +1087,6 @@ fn handle_get_rect_copydata(bytes: &[u8]) -> Option<LRESULT> {
         };
         if is_non_empty_rect(g.last_icon_rect) && now.saturating_sub(g.last_icon_rect_ms) < 10_000 {
             Some(g.last_icon_rect)
-        } else if is_non_empty_rect(g.anchor_rect) {
-            Some(g.anchor_rect)
         } else {
             None
         }
@@ -1195,14 +1141,16 @@ unsafe fn extract_color_icon_pixmap(hbm_color: HBITMAP, hbm_mask: HBITMAP) -> Op
 
     let w = bmp.bmWidth as u32;
     let h = bmp.bmHeight as u32;
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w as i32,
-        biHeight: -(h as i32),
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -1218,13 +1166,7 @@ unsafe fn extract_color_icon_pixmap(hbm_color: HBITMAP, hbm_mask: HBITMAP) -> Op
         DIB_RGB_COLORS,
     );
 
-    let mut any_alpha = false;
-    for px in color_buf.chunks_exact(4) {
-        if px[3] != 0 {
-            any_alpha = true;
-            break;
-        }
-    }
+    let any_alpha = color_buf.chunks_exact(4).any(|px| px[3] != 0);
 
     let mut mask_buf = Vec::new();
     if !any_alpha && !hbm_mask.is_invalid() {
@@ -1264,22 +1206,12 @@ unsafe fn extract_color_icon_pixmap(hbm_color: HBITMAP, hbm_mask: HBITMAP) -> Op
             .zip(mask_buf.chunks_exact(4))
             .zip(dst.chunks_exact_mut(4))
         {
-            if m[0] == 0 && m[1] == 0 && m[2] == 0 {
+            // Masked-out pixels stay transparent, but a colored one (XOR mask) is kept as opaque.
+            if m[..3] == [0; 3] || src[..3] != [0; 3] {
                 out[0] = src[2];
                 out[1] = src[1];
                 out[2] = src[0];
                 out[3] = 255;
-            } else if src[0] != 0 || src[1] != 0 || src[2] != 0 {
-                // Preserve XOR-mask pixel color as opaque instead of discarding
-                out[0] = src[2];
-                out[1] = src[1];
-                out[2] = src[0];
-                out[3] = 255;
-            } else {
-                out[0] = 0;
-                out[1] = 0;
-                out[2] = 0;
-                out[3] = 0;
             }
         }
     } else {
@@ -1313,14 +1245,16 @@ unsafe fn extract_mono_icon_pixmap(hbm_mask: HBITMAP) -> Option<Pixmap> {
         return None;
     }
 
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w as i32,
-        biHeight: -(total_h as i32),
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(total_h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -1353,33 +1287,12 @@ unsafe fn extract_mono_icon_pixmap(hbm_mask: HBITMAP) -> Option<Pixmap> {
     {
         let and_white = and_px[0] != 0 || and_px[1] != 0 || and_px[2] != 0;
         let xor_white = xor_px[0] != 0 || xor_px[1] != 0 || xor_px[2] != 0;
-        match (and_white, xor_white) {
-            (false, false) => {
-                out[0] = 0;
-                out[1] = 0;
-                out[2] = 0;
-                out[3] = 255;
-            }
-            (false, true) => {
-                out[0] = 255;
-                out[1] = 255;
-                out[2] = 255;
-                out[3] = 255;
-            }
-            (true, false) => {
-                out[0] = 0;
-                out[1] = 0;
-                out[2] = 0;
-                out[3] = 0;
-            }
-            (true, true) => {
-                // Invert pixel: render as crisp white fallback
-                out[0] = 255;
-                out[1] = 255;
-                out[2] = 255;
-                out[3] = 255;
-            }
-        }
+        // Both planes set means "invert": render as crisp white fallback.
+        out.copy_from_slice(&match (and_white, xor_white) {
+            (false, false) => [0, 0, 0, 255],
+            (_, true) => [255; 4],
+            (true, false) => [0; 4],
+        });
     }
 
     Some(pixmap)
@@ -1402,6 +1315,7 @@ unsafe extern "system" fn systray_proxy_wndproc(
 ) -> LRESULT {
     if msg == WM_TIMER && wparam.0 == TIMER_SNAPSHOT_DEBOUNCE {
         let _ = KillTimer(hwnd, TIMER_SNAPSHOT_DEBOUNCE);
+        SNAPSHOT_PENDING.store(false, Ordering::Release);
         flush_runtime_tray_snapshot();
         return LRESULT(0);
     }
@@ -1422,13 +1336,11 @@ unsafe extern "system" fn systray_proxy_wndproc(
                     return res;
                 }
             }
-            return forward_to_explorer(hwnd, msg, wparam, lparam).unwrap_or(LRESULT(0));
-        } else {
-            return forward_to_explorer(hwnd, msg, wparam, lparam).unwrap_or(LRESULT(0));
         }
+        return forward_to_explorer(hwnd, msg, wparam, lparam).unwrap_or(LRESULT(0));
     }
 
-    if msg == WM_COMMAND || (msg >= WM_USER && msg < WM_APP_LIMIT) {
+    if msg == WM_COMMAND || (WM_USER..WM_APP_LIMIT).contains(&msg) {
         if let Some(res) = forward_to_explorer(hwnd, msg, wparam, lparam) {
             return res;
         }
@@ -1776,6 +1688,29 @@ mod tests {
         let truncated = derive_display_name(&long_tip, None);
         assert_eq!(truncated.chars().count(), MAX_DISPLAY_NAME_CHARS);
         assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn repeated_tray_messages_count_as_no_change() {
+        let send = |message: u32, tip: &str| {
+            let mut nid = [0u8; 976];
+            nid[..4].copy_from_slice(&976u32.to_le_bytes());
+            nid[8..16].copy_from_slice(&0x7FFF_FFF0u64.to_le_bytes());
+            nid[20..24].copy_from_slice(&NIF_TIP.0.to_le_bytes());
+            for (i, unit) in tip.encode_utf16().enumerate() {
+                nid[40 + i * 2..42 + i * 2].copy_from_slice(&unit.to_le_bytes());
+            }
+            let mut bytes = SHELLTRAYDATA_MAGIC.to_le_bytes().to_vec();
+            bytes.extend(message.to_le_bytes());
+            bytes.extend(nid);
+            handle_notify_icon_copydata(&bytes)
+        };
+        assert_eq!(send(NIM_ADD.0, "App\nMemory 70%"), IconChange::List);
+        assert_eq!(send(NIM_MODIFY.0, "App\nMemory 70%"), IconChange::None);
+        assert_eq!(send(NIM_MODIFY.0, "App\nMemory 71%"), IconChange::Look);
+        assert_eq!(send(NIM_SETVERSION.0, ""), IconChange::None);
+        assert_eq!(send(NIM_DELETE.0, ""), IconChange::List);
+        assert_eq!(send(NIM_DELETE.0, ""), IconChange::None);
     }
 
     #[test]

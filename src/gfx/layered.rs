@@ -178,14 +178,16 @@ impl LayeredWindow {
             self.free_dib();
             let screen_dc = GetDC(None);
             let mem_dc = CreateCompatibleDC(screen_dc);
-            let mut bmi = BITMAPINFO::default();
-            bmi.bmiHeader = BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h, // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let mut bits: *mut c_void = std::ptr::null_mut();
@@ -248,12 +250,10 @@ impl LayeredWindow {
         let pixel_count = (w * h) as usize;
         unsafe {
             let dst = std::slice::from_raw_parts_mut(self.bits, pixel_count * 4);
-            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                // RGBA -> BGRA (both premultiplied)
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = s[3];
+            for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+                // RGBA -> BGRA (both premultiplied), whole pixels at a time so it vectorises.
+                let v = u32::from_le_bytes(*s);
+                *d = ((v & 0xFF00_FF00) | ((v & 0xFF) << 16) | ((v >> 16) & 0xFF)).to_le_bytes();
             }
 
             let pt_dst = POINT { x, y };

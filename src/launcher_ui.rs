@@ -14,6 +14,7 @@ use crate::gfx::text::{draw_text, fit_ellipsis, line_metrics, measure, FontKind}
 use crate::menubar;
 use crate::msg::{
     WM_APP_CHECK_UPDATE, WM_APP_FRAME, WM_APP_QUIT, WM_APP_REFRESH_SYSTRAY, WM_APP_RELOAD_CONFIG,
+    WM_MOUSELEAVE,
 };
 use crate::plugins::{self, DiscoveredPlugin, PluginMode};
 use crate::startup;
@@ -29,7 +30,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tiny_skia::{
     BlendMode, Color, FillRule, FilterQuality, GradientStop, LinearGradient, Paint, PathBuilder,
-    Pattern, Pixmap, PixmapPaint, Point, RadialGradient, SpreadMode, Stroke, Transform,
+    Pattern, Pixmap, PixmapMut, Point, RadialGradient, SpreadMode, Stroke, Transform,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -56,14 +57,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
-    GetWindowRect, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, SetCursor,
+    GetWindowRect, IsIconic, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HTCLIENT, IDC_ARROW,
     IDC_HAND, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWNORMAL, WM_CAPTURECHANGED, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, SIZE_MINIMIZED,
 };
 
-const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_STATUS: usize = 1;
 const TIMER_TRAY_REFRESH: usize = 52;
 
@@ -113,72 +113,60 @@ pub fn start_shell() -> Result<(), String> {
     Ok(())
 }
 
-pub fn stop_shell() {
+fn post_to_shell(msg: u32) {
     if let Some(hwnd) = shell_core_hwnd() {
         unsafe {
-            let _ = PostMessageW(hwnd, WM_APP_QUIT, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
         }
     }
+}
+
+pub fn stop_shell() {
+    post_to_shell(WM_APP_QUIT);
 }
 
 pub fn notify_shell_reload() {
-    if let Some(hwnd) = shell_core_hwnd() {
-        unsafe {
-            let _ = PostMessageW(hwnd, WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0));
-        }
-    }
+    post_to_shell(WM_APP_RELOAD_CONFIG);
 }
 
 pub fn notify_shell_refresh_systray() {
-    if let Some(hwnd) = shell_core_hwnd() {
-        unsafe {
-            let _ = PostMessageW(hwnd, WM_APP_REFRESH_SYSTRAY, WPARAM(0), LPARAM(0));
-        }
-    }
+    post_to_shell(WM_APP_REFRESH_SYSTRAY);
 }
 
-pub fn focus_existing_launcher() -> bool {
-    if let Ok(hwnd) = unsafe { FindWindowW(LAUNCHER_CLASS, None) } {
-        if !hwnd.is_invalid() {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
-            }
-            return true;
+/// Brings an open launcher window to the front, and starts an update check in it if asked.
+fn focus_existing_launcher(check_update: bool) -> bool {
+    unsafe {
+        let Some(hwnd) = FindWindowW(LAUNCHER_CLASS, None).ok().filter(|h| !h.is_invalid()) else {
+            return false;
+        };
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+        if check_update {
+            let _ = PostMessageW(hwnd, WM_APP_CHECK_UPDATE, WPARAM(0), LPARAM(0));
         }
     }
-    false
+    true
 }
 
-pub fn open_or_focus_launcher() {
-    if focus_existing_launcher() {
+fn open_launcher(check_update: bool) {
+    if focus_existing_launcher(check_update) {
         return;
     }
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe)
             .arg("--launcher")
+            .args(check_update.then_some("--check-update"))
             .creation_flags((CREATE_NO_WINDOW | DETACHED_PROCESS).0)
             .spawn();
     }
 }
 
+pub fn open_or_focus_launcher() {
+    open_launcher(false);
+}
+
 pub fn open_or_focus_launcher_for_update() {
-    if let Ok(hwnd) = unsafe { FindWindowW(LAUNCHER_CLASS, None) } {
-        if !hwnd.is_invalid() {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
-                let _ = PostMessageW(hwnd, WM_APP_CHECK_UPDATE, WPARAM(0), LPARAM(0));
-            }
-            return;
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe)
-            .args(["--launcher", "--check-update"])
-            .creation_flags((CREATE_NO_WINDOW | DETACHED_PROCESS).0)
-            .spawn();
-    }
+    open_launcher(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -475,7 +463,6 @@ struct SliderDrag {
     kind: SliderKind,
     x0: f32,
     x1: f32,
-    raw_t: f32,
     dirty: bool,
 }
 
@@ -487,114 +474,53 @@ struct ScrollbarDrag {
     grab_offset_y: f32,
 }
 
+/// Slider positions (0..=1), indexed by `SliderKind`.
 struct SliderVisuals {
-    icon_display: f32,
-    icon_target: f32,
-    mag_display: f32,
-    mag_target: f32,
-    menubar_display: f32,
-    menubar_target: f32,
-    notch_w_display: f32,
-    notch_w_target: f32,
-    notch_h_display: f32,
-    notch_h_target: f32,
+    display: [f32; 5],
+    target: [f32; 5],
 }
 
 impl SliderVisuals {
+    fn fracs(cfg: &Config) -> [f32; 5] {
+        [
+            icon_size_to_frac(cfg.dock.icon_size),
+            magnify_to_frac(cfg.dock.magnify),
+            menubar_height_to_frac(cfg.menu_bar.height),
+            notch_width_to_frac(cfg.notch.width),
+            notch_height_to_frac(cfg.notch.height),
+        ]
+    }
+
     fn from_cfg(cfg: &Config) -> Self {
-        let icon = icon_size_to_frac(cfg.dock.icon_size);
-        let mag = magnify_to_frac(cfg.dock.magnify);
-        let mb = menubar_height_to_frac(cfg.menu_bar.height);
-        let nw = notch_width_to_frac(cfg.notch.width);
-        let nh = notch_height_to_frac(cfg.notch.height);
-        Self {
-            icon_display: icon,
-            icon_target: icon,
-            mag_display: mag,
-            mag_target: mag,
-            menubar_display: mb,
-            menubar_target: mb,
-            notch_w_display: nw,
-            notch_w_target: nw,
-            notch_h_display: nh,
-            notch_h_target: nh,
-        }
+        let fracs = Self::fracs(cfg);
+        Self { display: fracs, target: fracs }
     }
 
     fn display(&self, kind: SliderKind) -> f32 {
-        match kind {
-            SliderKind::DockIconSize => self.icon_display,
-            SliderKind::DockMagnify => self.mag_display,
-            SliderKind::MenuBarHeight => self.menubar_display,
-            SliderKind::NotchWidth => self.notch_w_display,
-            SliderKind::NotchHeight => self.notch_h_display,
-        }
+        self.display[kind as usize]
     }
 
     fn set_target(&mut self, kind: SliderKind, t: f32) {
-        let t = t.clamp(0.0, 1.0);
-        match kind {
-            SliderKind::DockIconSize => self.icon_target = t,
-            SliderKind::DockMagnify => self.mag_target = t,
-            SliderKind::MenuBarHeight => self.menubar_target = t,
-            SliderKind::NotchWidth => self.notch_w_target = t,
-            SliderKind::NotchHeight => self.notch_h_target = t,
-        }
+        self.target[kind as usize] = t.clamp(0.0, 1.0);
     }
 
     fn set_immediate(&mut self, kind: SliderKind, t: f32) {
-        let t = t.clamp(0.0, 1.0);
-        match kind {
-            SliderKind::DockIconSize => {
-                self.icon_display = t;
-                self.icon_target = t;
-            }
-            SliderKind::DockMagnify => {
-                self.mag_display = t;
-                self.mag_target = t;
-            }
-            SliderKind::MenuBarHeight => {
-                self.menubar_display = t;
-                self.menubar_target = t;
-            }
-            SliderKind::NotchWidth => {
-                self.notch_w_display = t;
-                self.notch_w_target = t;
-            }
-            SliderKind::NotchHeight => {
-                self.notch_h_display = t;
-                self.notch_h_target = t;
-            }
-        }
+        self.set_target(kind, t);
+        self.display[kind as usize] = self.target[kind as usize];
     }
 
     fn sync_targets_from_cfg(&mut self, cfg: &Config) {
-        self.icon_target = icon_size_to_frac(cfg.dock.icon_size);
-        self.mag_target = magnify_to_frac(cfg.dock.magnify);
-        self.menubar_target = menubar_height_to_frac(cfg.menu_bar.height);
-        self.notch_w_target = notch_width_to_frac(cfg.notch.width);
-        self.notch_h_target = notch_height_to_frac(cfg.notch.height);
+        self.target = Self::fracs(cfg);
     }
 
     fn step(&mut self, dt: f32) -> (bool, bool) {
-        let icon_before = self.icon_display;
-        let mag_before = self.mag_display;
-        let mb_before = self.menubar_display;
-        let nw_before = self.notch_w_display;
-        let nh_before = self.notch_h_display;
-
-        let a1 = exp_smooth(&mut self.icon_display, self.icon_target, 24.0, dt, 0.0008);
-        let a2 = exp_smooth(&mut self.mag_display, self.mag_target, 24.0, dt, 0.0008);
-        let a3 = exp_smooth(&mut self.menubar_display, self.menubar_target, 24.0, dt, 0.0008);
-        let a4 = exp_smooth(&mut self.notch_w_display, self.notch_w_target, 24.0, dt, 0.0008);
-        let a5 = exp_smooth(&mut self.notch_h_display, self.notch_h_target, 24.0, dt, 0.0008);
-
-        let changed = (self.icon_display - icon_before).abs() > 1e-6
-            || (self.mag_display - mag_before).abs() > 1e-6
-            || (self.menubar_display - mb_before).abs() > 1e-6
-            || (self.notch_w_display - nw_before).abs() > 1e-6
-            || (self.notch_h_display - nh_before).abs() > 1e-6;
-        (changed, a1 || a2 || a3 || a4 || a5)
+        let (mut changed, mut animating) = (false, false);
+        for (cur, target) in self.display.iter_mut().zip(self.target) {
+            let before = *cur;
+            animating |= exp_smooth(cur, target, 24.0, dt, 0.0008);
+            changed |= (*cur - before).abs() > 1e-6;
+        }
+        (changed, animating)
     }
 }
 
@@ -796,6 +722,44 @@ impl LauncherColors {
             }
         }
     }
+
+    fn pill(&self, st: BtnInteraction) -> Color {
+        if st.pressed {
+            self.pressed
+        } else if st.hovered {
+            self.pill_hover
+        } else {
+            self.pill_bg
+        }
+    }
+
+    fn accent_btn(&self, st: BtnInteraction) -> Color {
+        if st.pressed {
+            self.accent_pressed
+        } else if st.hovered {
+            self.accent_hover
+        } else {
+            self.accent
+        }
+    }
+
+    fn danger(&self, st: BtnInteraction) -> Color {
+        if st.pressed {
+            Color::from_rgba8(225, 52, 42, 255)
+        } else if st.hovered {
+            self.red
+        } else {
+            self.red_soft
+        }
+    }
+
+    fn danger_text(&self, st: BtnInteraction) -> Color {
+        if st.hovered || st.pressed {
+            Color::WHITE
+        } else {
+            self.red_text
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -974,8 +938,11 @@ struct LauncherState {
     /// Window glass, kept with the (dark, see-through) pair it was painted for.
     glass_pm: Option<((bool, bool), Pixmap)>,
     content_pm: Option<Pixmap>,
+    /// First row and pixels of the band behind the tab bar, so sliding its lens repaints nothing else.
+    nav_under: (usize, Vec<u8>),
     logo_cache: Option<(u32, Pixmap)>,
-    pin_icon_cache: HashMap<String, Pixmap>,
+    /// Row icons ready to draw; `None` is a tray app whose icon could not be loaded.
+    pin_icon_cache: HashMap<String, Option<Pixmap>>,
     runtime_tray: Vec<RuntimeTrayEntry>,
     tray_rows: Vec<TrayRowItem>,
     discovered_plugins: Vec<DiscoveredPlugin>,
@@ -989,6 +956,11 @@ struct LauncherState {
 
 thread_local! {
     static LAUNCHER: RefCell<Option<LauncherState>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the open window's state; `None` when there is none or it is already borrowed.
+fn with_state<R>(f: impl FnOnce(&mut LauncherState) -> R) -> Option<R> {
+    LAUNCHER.with(|l| l.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,16 +989,7 @@ fn run_with_options(open_updates_tab: bool) {
     let mutex_handle = unsafe { CreateMutexW(None, false, w!("Local\\Sapling.Launcher")) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         log::info!("Launcher already open; focusing existing window");
-        let _ = focus_existing_launcher();
-        if open_updates_tab {
-            if let Ok(hwnd) = unsafe { FindWindowW(LAUNCHER_CLASS, None) } {
-                if !hwnd.is_invalid() {
-                    unsafe {
-                        let _ = PostMessageW(hwnd, WM_APP_CHECK_UPDATE, WPARAM(0), LPARAM(0));
-                    }
-                }
-            }
-        }
+        focus_existing_launcher(open_updates_tab);
         unsafe { CoUninitialize() };
         return;
     }
@@ -1124,6 +1087,7 @@ fn run_with_options(open_updates_tab: bool) {
         frame_pm: None,
         glass_pm: None,
         content_pm: None,
+        nav_under: (0, Vec::new()),
         logo_cache: None,
         pin_icon_cache: HashMap::new(),
         runtime_tray,
@@ -1221,7 +1185,8 @@ impl LauncherState {
         frameclock::set_animating(true);
     }
 
-    fn step_animations(&mut self, dt: f32) -> (bool, bool, bool) {
+    /// Returns (page changed, tab bar changed, scrolled, still moving).
+    fn step_animations(&mut self, dt: f32) -> (bool, bool, bool, bool) {
         let (sliders_changed, sliders_anim) = self.sliders.step(dt);
 
         let scroll_before = self.scroll_y;
@@ -1250,22 +1215,23 @@ impl LauncherState {
         let nav_anim = exp_smooth(&mut self.nav_pos, self.tab as usize as f32, 16.0, dt, 0.004);
         let nav_changed = self.nav_pos != nav_before;
 
-        let any_changed = sliders_changed || scroll_changed || toggles_changed || nav_changed;
+        let page_changed = sliders_changed || scroll_changed || toggles_changed;
         let still_anim = sliders_anim || scroll_anim || toggles_anim || nav_anim;
-        (any_changed, scroll_changed, still_anim)
+        (page_changed, nav_changed, scroll_changed, still_anim)
+    }
+
+    /// Topmost hit area under the cursor.
+    fn hit_at(&self, x: f32, y: f32) -> Option<&HitRect> {
+        self.hits.iter().rev().find(|h| h.contains(x, y))
     }
 
     fn sync_hover_at_last_mouse(&mut self) {
         if let Some((mx, my)) = self.last_mouse {
-            let new_hov = self
-                .hits
-                .iter()
-                .rev()
-                .find(|h| h.contains(mx, my))
-                .map(|h| h.id);
+            let new_hov = self.hit_at(mx, my).map(|h| h.id);
             if new_hov != self.hovered_id {
                 self.hovered_id = new_hov;
-                self.render();
+                // Shown with the next frame, rather than painting this one twice.
+                self.needs_render = true;
             }
         }
     }
@@ -1320,12 +1286,8 @@ impl LauncherState {
         }
     }
 
-    fn ensure_tray_rule_key(
-        &mut self,
-        app_id: &str,
-        label: &str,
-        default_vis: TrayVisibility,
-    ) -> String {
+    fn ensure_tray_rule_key(&mut self, row: &TrayRowItem) -> String {
+        let (app_id, label) = (row.app_id.as_str(), row.display_name.as_str());
         let key = app_id.to_ascii_lowercase();
         let existing_key = if self.cfg.menu_bar.tray_rules.contains_key(&key) {
             None
@@ -1342,11 +1304,10 @@ impl LauncherState {
                 self.cfg.menu_bar.tray_rules.insert(key.clone(), rule);
             }
         }
-        let rule = self.cfg.menu_bar.tray_rules.entry(key.clone()).or_insert_with(|| {
-            let mut r = config::TrayAppRule::default();
-            r.visibility = default_vis;
-            r.label = Some(label.to_string());
-            r
+        let rule = self.cfg.menu_bar.tray_rules.entry(key.clone()).or_insert_with(|| config::TrayAppRule {
+            visibility: row.visibility,
+            label: Some(label.to_string()),
+            ..Default::default()
         });
         if rule.label.as_deref().is_none_or(|s| s.trim().is_empty()) && !label.trim().is_empty() {
             rule.label = Some(label.to_string());
@@ -1378,6 +1339,37 @@ impl LauncherState {
                 log::warn!("Launcher failed to save config: {e}");
                 self.set_toast(format!("Save failed: {e}"), true);
             }
+        }
+    }
+
+    fn toggle(&mut self, setting: fn(&mut Config) -> &mut bool, msg: &str) {
+        let on = setting(&mut self.cfg);
+        *on = !*on;
+        self.save_and_apply(msg);
+        self.request_anim();
+    }
+
+    fn open_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.scroll_y = 0.0;
+        self.target_scroll_y = 0.0;
+        self.confirm_reset_until = None;
+    }
+
+    fn move_tray(&mut self, idx: usize, up: bool) {
+        let Some(row) = self.tray_rows.get(idx).filter(|r| r.visibility == TrayVisibility::MenuBar).cloned() else {
+            return;
+        };
+        self.normalize_pinned_tray_order();
+        let order = &mut self.cfg.menu_bar.pinned_tray_order;
+        let Some(pos) = order.iter().position(|p| p.eq_ignore_ascii_case(&row.app_id)) else {
+            return;
+        };
+        let other = if up { pos.wrapping_sub(1) } else { pos + 1 };
+        if other < order.len() {
+            order.swap(pos, other);
+            self.rebuild_tray_rows();
+            self.save_and_apply("Menu bar order updated");
         }
     }
 
@@ -1437,14 +1429,13 @@ impl LauncherState {
                 unsafe {
                     let _ = ShowWindow(self.win.hwnd, SW_MINIMIZE);
                 }
+                // The state is borrowed here, so WM_SIZE could not do this.
+                self.free_surfaces();
                 return;
             }
             Action::SelectTab(tab) => {
                 if self.tab != tab {
-                    self.tab = tab;
-                    self.scroll_y = 0.0;
-                    self.target_scroll_y = 0.0;
-                    self.confirm_reset_until = None;
+                    self.open_tab(tab);
                     if tab == Tab::MenuBar {
                         self.refresh_menubar_data();
                         notify_shell_refresh_systray();
@@ -1490,16 +1481,8 @@ impl LauncherState {
                     Err(e) => self.set_toast(e, true),
                 }
             }
-            Action::ToggleHideTaskbar => {
-                self.cfg.hide_taskbar = !self.cfg.hide_taskbar;
-                self.save_and_apply("Saved & applied");
-                self.request_anim();
-            }
-            Action::ToggleDockAutoHide => {
-                self.cfg.dock.auto_hide = !self.cfg.dock.auto_hide;
-                self.save_and_apply("Dock auto-hide updated");
-                self.request_anim();
-            }
+            Action::ToggleHideTaskbar => self.toggle(|c| &mut c.hide_taskbar, "Saved & applied"),
+            Action::ToggleDockAutoHide => self.toggle(|c| &mut c.dock.auto_hide, "Dock auto-hide updated"),
             Action::SetTheme(choice) => {
                 self.cfg.theme = choice.as_str().to_string();
                 theme::apply_win32_menu_theme(&self.cfg.theme);
@@ -1515,7 +1498,6 @@ impl LauncherState {
                     kind,
                     x0,
                     x1,
-                    raw_t,
                     dirty,
                 });
                 self.request_anim();
@@ -1588,47 +1570,19 @@ impl LauncherState {
                     }
                 }
             }
-            Action::ToggleMenuBarEnabled => {
-                self.cfg.menu_bar.enabled = !self.cfg.menu_bar.enabled;
-                self.save_and_apply("Menu bar updated");
-                self.request_anim();
-            }
-            Action::ToggleMenuBarTransparent => {
-                self.cfg.menu_bar.transparent = !self.cfg.menu_bar.transparent;
-                self.save_and_apply("Menu bar updated");
-                self.request_anim();
-            }
+            Action::ToggleMenuBarEnabled => self.toggle(|c| &mut c.menu_bar.enabled, "Menu bar updated"),
+            Action::ToggleMenuBarTransparent => self.toggle(|c| &mut c.menu_bar.transparent, "Menu bar updated"),
             Action::SetClockFormat(idx) => {
                 if let Some((fmt, _)) = CLOCK_PRESETS.get(idx) {
                     self.cfg.menu_bar.clock_format = (*fmt).to_string();
                     self.save_and_apply("Clock format updated");
                 }
             }
-            Action::ToggleWifi => {
-                self.cfg.menu_bar.show_wifi = !self.cfg.menu_bar.show_wifi;
-                self.save_and_apply("Saved & applied");
-                self.request_anim();
-            }
-            Action::ToggleBattery => {
-                self.cfg.menu_bar.show_battery = !self.cfg.menu_bar.show_battery;
-                self.save_and_apply("Saved & applied");
-                self.request_anim();
-            }
-            Action::ToggleSong => {
-                self.cfg.menu_bar.show_song = !self.cfg.menu_bar.show_song;
-                self.save_and_apply("Saved & applied");
-                self.request_anim();
-            }
-            Action::ToggleVolume => {
-                self.cfg.menu_bar.show_volume = !self.cfg.menu_bar.show_volume;
-                self.save_and_apply("Saved & applied");
-                self.request_anim();
-            }
-            Action::ToggleBluetooth => {
-                self.cfg.menu_bar.show_bluetooth = !self.cfg.menu_bar.show_bluetooth;
-                self.save_and_apply("Saved & applied");
-                self.request_anim();
-            }
+            Action::ToggleWifi => self.toggle(|c| &mut c.menu_bar.show_wifi, "Saved & applied"),
+            Action::ToggleBattery => self.toggle(|c| &mut c.menu_bar.show_battery, "Saved & applied"),
+            Action::ToggleSong => self.toggle(|c| &mut c.menu_bar.show_song, "Saved & applied"),
+            Action::ToggleVolume => self.toggle(|c| &mut c.menu_bar.show_volume, "Saved & applied"),
+            Action::ToggleBluetooth => self.toggle(|c| &mut c.menu_bar.show_bluetooth, "Saved & applied"),
             Action::RefreshTrayApps => {
                 notify_shell_refresh_systray();
                 self.runtime_tray = systray::load_runtime_tray_snapshot();
@@ -1654,11 +1608,7 @@ impl LauncherState {
             }
             Action::ToggleTrayIconStyle(idx) => {
                 if let Some(row) = self.tray_rows.get(idx).cloned() {
-                    let key = self.ensure_tray_rule_key(
-                        &row.app_id,
-                        &row.display_name,
-                        row.visibility,
-                    );
+                    let key = self.ensure_tray_rule_key(&row);
                     let mut next_mono = true;
                     if let Some(rule) = self.cfg.menu_bar.tray_rules.get_mut(&key) {
                         next_mono = if rule.custom_icon.is_some() {
@@ -1687,11 +1637,7 @@ impl LauncherState {
             Action::SetTrayCustomIcon(idx) => {
                 if let Some(row) = self.tray_rows.get(idx).cloned() {
                     if let Some(img_path) = pick_icon_file(self.win.hwnd) {
-                        let key = self.ensure_tray_rule_key(
-                            &row.app_id,
-                            &row.display_name,
-                            row.visibility,
-                        );
+                        let key = self.ensure_tray_rule_key(&row);
                         if let Some(rule) = self.cfg.menu_bar.tray_rules.get_mut(&key) {
                             rule.custom_icon = Some(img_path);
                         }
@@ -1704,11 +1650,7 @@ impl LauncherState {
             }
             Action::ResetTrayCustomIcon(idx) => {
                 if let Some(row) = self.tray_rows.get(idx).cloned() {
-                    let key = self.ensure_tray_rule_key(
-                        &row.app_id,
-                        &row.display_name,
-                        row.visibility,
-                    );
+                    let key = self.ensure_tray_rule_key(&row);
                     if let Some(rule) = self.cfg.menu_bar.tray_rules.get_mut(&key) {
                         rule.custom_icon = None;
                     }
@@ -1718,46 +1660,8 @@ impl LauncherState {
                     self.save_and_apply("Default tray icon restored");
                 }
             }
-            Action::MoveTrayUp(idx) => {
-                if let Some(row) = self.tray_rows.get(idx).cloned() {
-                    if row.visibility == TrayVisibility::MenuBar {
-                        self.normalize_pinned_tray_order();
-                        if let Some(pos) = self
-                            .cfg
-                            .menu_bar
-                            .pinned_tray_order
-                            .iter()
-                            .position(|p| p.eq_ignore_ascii_case(&row.app_id))
-                        {
-                            if pos > 0 {
-                                self.cfg.menu_bar.pinned_tray_order.swap(pos, pos - 1);
-                                self.rebuild_tray_rows();
-                                self.save_and_apply("Menu bar order updated");
-                            }
-                        }
-                    }
-                }
-            }
-            Action::MoveTrayDown(idx) => {
-                if let Some(row) = self.tray_rows.get(idx).cloned() {
-                    if row.visibility == TrayVisibility::MenuBar {
-                        self.normalize_pinned_tray_order();
-                        if let Some(pos) = self
-                            .cfg
-                            .menu_bar
-                            .pinned_tray_order
-                            .iter()
-                            .position(|p| p.eq_ignore_ascii_case(&row.app_id))
-                        {
-                            if pos + 1 < self.cfg.menu_bar.pinned_tray_order.len() {
-                                self.cfg.menu_bar.pinned_tray_order.swap(pos, pos + 1);
-                                self.rebuild_tray_rows();
-                                self.save_and_apply("Menu bar order updated");
-                            }
-                        }
-                    }
-                }
-            }
+            Action::MoveTrayUp(idx) => self.move_tray(idx, true),
+            Action::MoveTrayDown(idx) => self.move_tray(idx, false),
             Action::RemoveTrayRule(idx) => {
                 if let Some(row) = self.tray_rows.get(idx).cloned() {
                     self.cfg
@@ -1789,11 +1693,7 @@ impl LauncherState {
                 };
                 self.set_toast(msg, false);
             }
-            Action::TogglePluginsEnabled => {
-                self.cfg.menu_bar.plugins_enabled = !self.cfg.menu_bar.plugins_enabled;
-                self.save_and_apply("Plugin setting updated");
-                self.request_anim();
-            }
+            Action::TogglePluginsEnabled => self.toggle(|c| &mut c.menu_bar.plugins_enabled, "Plugin setting updated"),
             Action::TogglePluginEnabled(idx) => {
                 if let Some(plugin) = self.discovered_plugins.get(idx) {
                     let id = plugin.manifest.id.clone();
@@ -1815,47 +1715,19 @@ impl LauncherState {
                     }
                 }
             }
-            Action::ToggleNotchEnabled => {
-                self.cfg.notch.enabled = !self.cfg.notch.enabled;
-                self.save_and_apply("Notch updated");
-                self.request_anim();
-            }
+            Action::ToggleNotchEnabled => self.toggle(|c| &mut c.notch.enabled, "Notch updated"),
             Action::SetNotchIdleStyle(style) => {
                 if self.cfg.notch.idle_style != style {
                     self.cfg.notch.idle_style = style;
                     self.save_and_apply("Notch style updated");
                 }
             }
-            Action::ToggleNotchExpandOnHover => {
-                self.cfg.notch.expand_on_hover = !self.cfg.notch.expand_on_hover;
-                self.save_and_apply("Notch updated");
-                self.request_anim();
-            }
-            Action::ToggleNotchShowMedia => {
-                self.cfg.notch.show_media = !self.cfg.notch.show_media;
-                self.save_and_apply("Notch updated");
-                self.request_anim();
-            }
-            Action::ToggleNotchShowHud => {
-                self.cfg.notch.show_hud = !self.cfg.notch.show_hud;
-                self.save_and_apply("Notch updated");
-                self.request_anim();
-            }
-            Action::ToggleNotchAlbumAccent => {
-                self.cfg.notch.album_accent = !self.cfg.notch.album_accent;
-                self.save_and_apply("Notch updated");
-                self.request_anim();
-            }
-            Action::ToggleNotchShowLyrics => {
-                self.cfg.notch.show_lyrics = !self.cfg.notch.show_lyrics;
-                self.save_and_apply("Notch updated");
-                self.request_anim();
-            }
-            Action::ToggleNotchIncludeOtherPlayers => {
-                self.cfg.notch.include_other_players = !self.cfg.notch.include_other_players;
-                self.save_and_apply("Notch updated");
-                self.request_anim();
-            }
+            Action::ToggleNotchExpandOnHover => self.toggle(|c| &mut c.notch.expand_on_hover, "Notch updated"),
+            Action::ToggleNotchShowMedia => self.toggle(|c| &mut c.notch.show_media, "Notch updated"),
+            Action::ToggleNotchShowHud => self.toggle(|c| &mut c.notch.show_hud, "Notch updated"),
+            Action::ToggleNotchAlbumAccent => self.toggle(|c| &mut c.notch.album_accent, "Notch updated"),
+            Action::ToggleNotchShowLyrics => self.toggle(|c| &mut c.notch.show_lyrics, "Notch updated"),
+            Action::ToggleNotchIncludeOtherPlayers => self.toggle(|c| &mut c.notch.include_other_players, "Notch updated"),
             Action::SetSpotlightHotkey(idx) => {
                 let choices = ["Alt+Space", "Win+Space", "Ctrl+Space"];
                 if let Some(hk) = choices.get(idx) {
@@ -1871,11 +1743,7 @@ impl LauncherState {
                 };
                 self.save_and_apply("Windows key updated");
             }
-            Action::ToggleSwitcher => {
-                self.cfg.switcher.enabled = !self.cfg.switcher.enabled;
-                self.save_and_apply("Switcher updated");
-                self.request_anim();
-            }
+            Action::ToggleSwitcher => self.toggle(|c| &mut c.switcher.enabled, "Switcher updated"),
             Action::RestoreTaskbar => {
                 let restored = taskbar::restore_from_runtime_file();
                 if restored {
@@ -1940,22 +1808,9 @@ impl LauncherState {
                 };
                 crate::launcher::open(url);
             }
-            Action::ToggleAutoCheckUpdates => {
-                self.cfg.updates.auto_check = !self.cfg.updates.auto_check;
-                self.save_and_apply("Update settings saved");
-                self.request_anim();
-            }
-            Action::ToggleAutoInstallUpdates => {
-                self.cfg.updates.auto_install = !self.cfg.updates.auto_install;
-                self.save_and_apply("Update settings saved");
-                self.request_anim();
-            }
-            Action::JumpToUpdates => {
-                self.tab = Tab::System;
-                self.scroll_y = 0.0;
-                self.target_scroll_y = 0.0;
-                self.confirm_reset_until = None;
-            }
+            Action::ToggleAutoCheckUpdates => self.toggle(|c| &mut c.updates.auto_check, "Update settings saved"),
+            Action::ToggleAutoInstallUpdates => self.toggle(|c| &mut c.updates.auto_install, "Update settings saved"),
+            Action::JumpToUpdates => self.open_tab(Tab::System),
             Action::ShowAboutSapling => {
                 crate::about::show_sapling(&self.cfg, true);
             }
@@ -2048,7 +1903,8 @@ impl LauncherState {
             return None;
         }
 
-        if dirty {
+        // No frame means it was let go while minimised.
+        if dirty || self.frame_pm.is_none() {
             self.render();
         }
         dialog_status
@@ -2132,6 +1988,9 @@ impl LauncherState {
 
     fn render(&mut self) {
         self.needs_render = false;
+        if unsafe { IsIconic(self.win.hwnd) }.as_bool() {
+            return; // WM_SIZE repaints when the window comes back.
+        }
         let w = self.win_w.max(1) as u32;
         let h = self.win_h.max(1) as u32;
         let Some(mut pm) = self
@@ -2191,28 +2050,14 @@ impl LauncherState {
             content_pm.fill(Color::TRANSPARENT);
             let mut pin_icon_cache = std::mem::take(&mut self.pin_icon_cache);
             let mut inner_hits = Vec::new();
-            let mut total_h = self.draw_tab_content(
-                &mut content_pm,
-                rw,
-                view_h,
-                &c,
-                &mut inner_hits,
-                &mut pin_icon_cache,
-            );
+            let mut total_h = self.draw_tab_content(&mut content_pm, rw, &c, &mut inner_hits, &mut pin_icon_cache);
             self.max_scroll = (total_h - view_h).max(0.0);
             self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll);
             if self.scroll_y > self.max_scroll || self.scroll_y < 0.0 {
                 self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
                 content_pm.fill(Color::TRANSPARENT);
                 inner_hits.clear();
-                total_h = self.draw_tab_content(
-                    &mut content_pm,
-                    rw,
-                    view_h,
-                    &c,
-                    &mut inner_hits,
-                    &mut pin_icon_cache,
-                );
+                total_h = self.draw_tab_content(&mut content_pm, rw, &c, &mut inner_hits, &mut pin_icon_cache);
                 self.max_scroll = (total_h - view_h).max(0.0);
                 self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll);
             }
@@ -2284,29 +2129,60 @@ impl LauncherState {
                 }
             }
 
-            pm.draw_pixmap(
-                rx.round() as i32,
-                view_y.round() as i32,
-                content_pm.as_ref(),
-                &PixmapPaint {
-                    blend_mode: BlendMode::SourceOver,
-                    ..PixmapPaint::default()
-                },
-                Transform::identity(),
-                None,
-            );
+            blit(&mut pm, &content_pm, rx.round() as i32, view_y.round() as i32);
             self.content_pm = Some(content_pm);
         }
 
         let nav_hits: Vec<HitRect> = self.hits.drain(nav_first..nav_first + nav_states.len()).collect();
         self.hits.extend(nav_hits);
-        self.draw_nav(&mut pm, nav_x, nav_y, nav_w, nav_h, &nav_states, &c);
 
         // Light catching the window edge
         if let Some(rim) = rounded_rect(pad + 0.5 * s, pad + 0.5 * s, cw - s, ch - s, 7.5 * s) {
             stroke_rim(&mut pm, &rim, s);
         }
 
+        let row = w as usize * 4;
+        let (top, end) = ((nav_y - 8.0 * s).max(0.0) as usize, ((nav_y + nav_h + 8.0 * s) as usize).min(h as usize));
+        self.nav_under.0 = top;
+        self.nav_under.1.clear();
+        self.nav_under.1.extend_from_slice(&pm.data()[top * row..end * row]);
+        self.draw_nav(&mut pm, nav_x, nav_y, nav_w, nav_h, &nav_states, &c);
+        self.finish_frame(pm);
+    }
+
+    /// Lets go of every full-window surface while nothing can be seen. Windows keeps its own copy.
+    fn free_surfaces(&mut self) {
+        self.frame_pm = None;
+        self.glass_pm = None;
+        self.content_pm = None;
+        self.nav_under = (0, Vec::new());
+        self.win.release_surface();
+    }
+
+    /// Repaints only the tab bar over what the last full render left behind it.
+    fn render_nav(&mut self) {
+        let Some(mut pm) = self.frame_pm.take() else {
+            return self.render();
+        };
+        let at = self.nav_under.0 * pm.width() as usize * 4;
+        pm.data_mut()[at..at + self.nav_under.1.len()].copy_from_slice(&self.nav_under.1);
+
+        let see_through = self.acrylic && theme::transparency_enabled();
+        let c = LauncherColors::from_palette(theme::current_palette(&self.cfg.theme), see_through);
+        // The tab hit areas are always last, in `Tab::ALL` order.
+        let nav_hits = &self.hits[self.hits.len() - Tab::ALL.len()..];
+        let states = Tab::ALL.map(|tab| {
+            let id = Some(nav_hits[tab as usize].id);
+            let hovered = self.hovered_id == id;
+            BtnInteraction { hovered, pressed: hovered && self.pressed_id == id }
+        });
+        let (x, y, h) = (nav_hits[0].x0, nav_hits[0].y0, NAV_H_DIP * self.scale);
+        let w = (NAV_W_DIP * self.scale).min(self.card_w_dip * self.scale - 32.0 * self.scale);
+        self.draw_nav(&mut pm, x, y, w, h, &states, &c);
+        self.finish_frame(pm);
+    }
+
+    fn finish_frame(&mut self, pm: Pixmap) {
         self.win.present(self.win_x, self.win_y, &pm);
         self.frame_pm = Some(pm);
         if self.nav_pos != self.tab as usize as f32 {
@@ -2390,14 +2266,7 @@ impl LauncherState {
             self.logo_cache = render_sapling_logo(logo_px).map(|p| (logo_px, p));
         }
         if let Some((_, ref logo_pm)) = self.logo_cache {
-            pm.draw_pixmap(
-                logo_x.round() as i32,
-                logo_y.round() as i32,
-                logo_pm.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                None,
-            );
+            blit(pm, logo_pm, logo_x.round() as i32, logo_y.round() as i32);
         }
         draw_text(pm, "Sapling", name_x, cy - 17.0 * s, 15.0 * s, FontKind::Bold, c.text);
         let ver = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -2457,35 +2326,17 @@ impl LauncherState {
         let by = cap_y + inset;
         if self.shell_running {
             let st = self.push_hit(bx, by, bx + stop_w, by + btn_h, Action::StopShell);
-            let bg = if st.pressed {
-                Color::from_rgba8(225, 52, 42, 255)
-            } else if st.hovered {
-                c.red
-            } else {
-                c.red_soft
-            };
-            let fg = if st.hovered || st.pressed { Color::WHITE } else { c.red_text };
+            let bg = c.danger(st);
+            let fg = c.danger_text(st);
             draw_icon_pill_button(pm, bx, by, stop_w, btn_h, "Stop", 12.0 * s, bg, fg, s, ActionIcon::Stop);
 
             let rx = bx + stop_w + inset;
             let st = self.push_hit(rx, by, rx + restart_w, by + btn_h, Action::RestartShell);
-            let bg = if st.pressed {
-                c.pressed
-            } else if st.hovered {
-                c.pill_hover
-            } else {
-                c.pill_bg
-            };
+            let bg = c.pill(st);
             draw_icon_pill_button(pm, rx, by, restart_w, btn_h, "Restart", 12.0 * s, bg, c.text, s, ActionIcon::Restart);
         } else {
             let st = self.push_hit(bx, by, bx + start_w, by + btn_h, Action::StartShell);
-            let bg = if st.pressed {
-                c.accent_pressed
-            } else if st.hovered {
-                c.accent_hover
-            } else {
-                c.accent
-            };
+            let bg = c.accent_btn(st);
             draw_icon_pill_button(pm, bx, by, start_w, btn_h, "Start Sapling", 12.0 * s, bg, Color::WHITE, s, ActionIcon::Play);
         }
 
@@ -2591,13 +2442,7 @@ impl LauncherState {
         let py = sy + 9.0 * s;
         let st = ctx.push_hit(px, py, px + pw, py + ph, Action::ToggleStartup);
         if let Some(pill) = rounded_rect(px, py, pw, ph, ph * 0.5) {
-            let bg = if st.pressed {
-                c.pressed
-            } else if st.hovered {
-                c.pill_hover
-            } else {
-                c.pill_bg
-            };
+            let bg = c.pill(st);
             glass(ctx.pm, &pill, bg, s);
         }
         let cy = py + ph * 0.5;
@@ -2615,10 +2460,9 @@ impl LauncherState {
         &self,
         pm: &mut Pixmap,
         pane_w: f32,
-        _view_h: f32,
         c: &LauncherColors,
         hits: &mut Vec<HitRect>,
-        pin_icon_cache: &mut HashMap<String, Pixmap>,
+        pin_icon_cache: &mut HashMap<String, Option<Pixmap>>,
     ) -> f32 {
         let s = self.scale;
         let cw = (CONTENT_W_DIP * s).min(pane_w - 48.0 * s);
@@ -2638,28 +2482,16 @@ impl LauncherState {
         };
 
         self.draw_page_title(&mut ctx, cx, 8.0 * s, cw);
-        let mut y = 72.0 * s;
-        match self.tab {
-            Tab::General => {
-                y = self.draw_tab_general(&mut ctx, cx, y, cw);
-            }
-            Tab::Dock => {
-                y = self.draw_tab_dock(&mut ctx, cx, y, cw);
-            }
-            Tab::MenuBar => {
-                y = self.draw_tab_menubar(&mut ctx, cx, y, cw);
-            }
-            Tab::Notch => {
-                y = self.draw_tab_notch(&mut ctx, cx, y, cw);
-            }
-            Tab::Shortcuts => {
-                y = self.draw_tab_shortcuts(&mut ctx, cx, y, cw);
-            }
-            Tab::System => {
-                y = self.draw_tab_system(&mut ctx, cx, y, cw);
-            }
-        }
-        y + (NAV_H_DIP + NAV_MARGIN_DIP * 2.0) * s
+        let y = 72.0 * s;
+        let end = match self.tab {
+            Tab::General => self.draw_tab_general(&mut ctx, cx, y, cw),
+            Tab::Dock => self.draw_tab_dock(&mut ctx, cx, y, cw),
+            Tab::MenuBar => self.draw_tab_menubar(&mut ctx, cx, y, cw),
+            Tab::Notch => self.draw_tab_notch(&mut ctx, cx, y, cw),
+            Tab::Shortcuts => self.draw_tab_shortcuts(&mut ctx, cx, y, cw),
+            Tab::System => self.draw_tab_system(&mut ctx, cx, y, cw),
+        };
+        end + (NAV_H_DIP + NAV_MARGIN_DIP * 2.0) * s
     }
 
     fn draw_tab_general(&self, ctx: &mut ContentCtx<'_>, x: f32, mut y: f32, w: f32) -> f32 {
@@ -2714,18 +2546,8 @@ impl LauncherState {
                 bh,
                 "Stop",
                 12.5 * s,
-                if st_s.pressed {
-                    Color::from_rgba8(225, 52, 42, 255)
-                } else if st_s.hovered {
-                    ctx.c.red
-                } else {
-                    ctx.c.red_soft
-                },
-                if st_s.hovered || st_s.pressed {
-                    Color::WHITE
-                } else {
-                    ctx.c.red_text
-                },
+                ctx.c.danger(st_s),
+                ctx.c.danger_text(st_s),
                 s,
                 ActionIcon::Stop,
             );
@@ -2738,13 +2560,7 @@ impl LauncherState {
                 bh,
                 "Restart",
                 12.5 * s,
-                if st_r.pressed {
-                    ctx.c.pressed
-                } else if st_r.hovered {
-                    ctx.c.pill_hover
-                } else {
-                    ctx.c.pill_bg
-                },
+                ctx.c.pill(st_r),
                 ctx.c.text,
                 s,
                 ActionIcon::Restart,
@@ -2763,13 +2579,7 @@ impl LauncherState {
                 bh,
                 "Start Sapling",
                 12.5 * s,
-                if st.pressed {
-                    ctx.c.accent_pressed
-                } else if st.hovered {
-                    ctx.c.accent_hover
-                } else {
-                    ctx.c.accent
-                },
+                ctx.c.accent_btn(st),
                 Color::WHITE,
                 s,
                 ActionIcon::Play,
@@ -2833,6 +2643,82 @@ impl LauncherState {
         y
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_slider_row(
+        &self,
+        ctx: &mut ContentCtx<'_>,
+        x: f32,
+        y: f32,
+        w: f32,
+        title: &str,
+        value_label: &str,
+        kind: SliderKind,
+    ) {
+        let s = ctx.s;
+        let sy = y - ctx.scroll_y;
+        draw_text(
+            ctx.pm,
+            title,
+            x + 16.0 * s,
+            sy + 12.0 * s,
+            13.0 * s,
+            FontKind::Medium,
+            ctx.c.text,
+        );
+        let (vw, _) = measure(value_label, 12.0 * s, FontKind::Medium);
+        draw_text(
+            ctx.pm,
+            value_label,
+            x + w - 16.0 * s - vw,
+            sy + 12.5 * s,
+            12.0 * s,
+            FontKind::Medium,
+            ctx.c.accent_text,
+        );
+
+        let track_x0 = x + 16.0 * s;
+        let track_x1 = x + w - 16.0 * s;
+        let track_w = (track_x1 - track_x0).max(10.0);
+        let track_h = 5.0 * s;
+        let track_y = sy + 37.5 * s;
+        let st = ctx.push_hit(
+            track_x0 - 8.0 * s,
+            track_y - 10.0 * s,
+            track_x1 + 8.0 * s,
+            track_y + 15.0 * s,
+            Action::SetSlider(kind, track_x0, track_x1),
+        );
+
+        if let Some(bg) = rounded_rect(track_x0, track_y, track_w, track_h, track_h * 0.5) {
+            fill_path(ctx.pm, &bg, ctx.c.toggle_off);
+        }
+        let clamped_frac = self.sliders.display(kind).clamp(0.0, 1.0);
+        let fill_w = (track_w * clamped_frac).max(track_h);
+        if let Some(fl) = rounded_rect(track_x0, track_y, fill_w, track_h, track_h * 0.5) {
+            fill_path(ctx.pm, &fl, ctx.c.accent);
+        }
+        let knob_cx = track_x0 + track_w * clamped_frac;
+        let knob_cy = track_y + track_h * 0.5;
+        // Wide capsule knob that swells while held
+        let grow = if st.pressed || self.dragging_slider.is_some_and(|d| d.kind == kind) {
+            2.0 * s
+        } else if st.hovered {
+            1.0 * s
+        } else {
+            0.0
+        };
+        let kw = 24.0 * s + grow * 2.0;
+        let kh = 15.0 * s + grow;
+        let knob = |dy: f32| rounded_rect(knob_cx - kw * 0.5, knob_cy - kh * 0.5 + dy, kw, kh, kh * 0.5);
+        if let Some(sh) = knob(1.0 * s) {
+            fill_path(ctx.pm, &sh, Color::from_rgba8(0, 0, 0, 56));
+        }
+        if let Some(kb) = knob(0.0) {
+            fill_path(ctx.pm, &kb, Color::WHITE);
+            stroke_path(ctx.pm, &kb, Color::from_rgba8(0, 0, 0, 32), 0.8 * s);
+        }
+    }
+
     fn draw_tab_dock(&self, ctx: &mut ContentCtx<'_>, x: f32, mut y: f32, w: f32) -> f32 {
         let s = ctx.s;
         ctx.section_label(x, y, "Size & Magnification");
@@ -2844,42 +2730,16 @@ impl LauncherState {
         ctx.draw_card(x, y, w, card1_h);
 
         let icon_t = self.sliders.display(SliderKind::DockIconSize);
-        let icon_dragging = self
-            .dragging_slider
-            .is_some_and(|d| d.kind == SliderKind::DockIconSize);
-        ctx.draw_slider_row(
-            x,
-            y,
-            w,
-            slider_row_h,
-            "Icon Size",
-            &format!("{} px", self.cfg.dock.icon_size),
-            icon_t,
-            SliderKind::DockIconSize,
-            icon_dragging,
-        );
+        self.draw_slider_row(ctx, x, y, w, "Icon Size", &format!("{} px", self.cfg.dock.icon_size), SliderKind::DockIconSize);
         ctx.draw_divider(x + 16.0 * s, y + slider_row_h, w - 32.0 * s);
 
         let mag_t = self.sliders.display(SliderKind::DockMagnify);
-        let mag_dragging = self
-            .dragging_slider
-            .is_some_and(|d| d.kind == SliderKind::DockMagnify);
         let mag_label = if self.cfg.dock.magnify <= 1.01 {
             "Off".to_string()
         } else {
             format!("{:.2}×", self.cfg.dock.magnify)
         };
-        ctx.draw_slider_row(
-            x,
-            y + slider_row_h,
-            w,
-            slider_row_h,
-            "Hover Magnification",
-            &mag_label,
-            mag_t,
-            SliderKind::DockMagnify,
-            mag_dragging,
-        );
+        self.draw_slider_row(ctx, x, y + slider_row_h, w, "Hover Magnification", &mag_label, SliderKind::DockMagnify);
         ctx.draw_divider(x + 16.0 * s, y + slider_row_h * 2.0, w - 32.0 * s);
 
         // Recessed miniature desktop stage for Live Dock Preview (concentric radii)
@@ -3003,25 +2863,7 @@ impl LauncherState {
         let btn_h = 26.0 * s;
         let add_x = x + w - add_w;
         let def_x = add_x - 8.0 * s - def_w;
-        let st_def =
-            ctx.push_hit(def_x, hdr_y, def_x + def_w, hdr_y + btn_h, Action::ResetDefaultPins);
-        draw_pill_button(
-            ctx.pm,
-            def_x,
-            hdr_y,
-            def_w,
-            btn_h,
-            "Defaults",
-            11.5 * s,
-            if st_def.pressed {
-                ctx.c.pressed
-            } else if st_def.hovered {
-                ctx.c.pill_hover
-            } else {
-                ctx.c.pill_bg
-            },
-            ctx.c.text,
-        );
+        ctx.pill_button(def_x, hdr_y, def_w, btn_h, "Defaults", 11.5 * s, Action::ResetDefaultPins);
         let st_add =
             ctx.push_hit(add_x, hdr_y, add_x + add_w, hdr_y + btn_h, Action::AddPinnedApp);
         draw_icon_pill_button(
@@ -3032,13 +2874,7 @@ impl LauncherState {
             btn_h,
             "Add App…",
             11.5 * s,
-            if st_add.pressed {
-                ctx.c.accent_pressed
-            } else if st_add.hovered {
-                ctx.c.accent_hover
-            } else {
-                ctx.c.accent
-            },
+            ctx.c.accent_btn(st_add),
             Color::WHITE,
             s,
             ActionIcon::Plus,
@@ -3094,7 +2930,7 @@ impl LauncherState {
                     custom_icon.as_deref().unwrap_or(""),
                     icon_px
                 );
-                if !ctx.pin_icon_cache.contains_key(&cache_key) {
+                if on_screen(ctx.pm, iy, icon_px as f32) && !ctx.pin_icon_cache.contains_key(&cache_key) {
                     let resolved_prof = crate::browser_profiles::resolve_pinned_profile(entry);
                     let icon_src = if let Some(ref c) = custom_icon {
                         let fallback = resolved_prof
@@ -3117,22 +2953,11 @@ impl LauncherState {
                     } else {
                         get_icon(entry, &label)
                     };
-                    if let Some(scaled_icon) = downsample_pixmap_area(&icon_src, icon_px, icon_px) {
-                        ctx.pin_icon_cache.insert(cache_key.clone(), scaled_icon);
-                    }
+                    let scaled_icon = downsample_pixmap_area(&icon_src, icon_px, icon_px);
+                    ctx.pin_icon_cache.insert(cache_key.clone(), scaled_icon);
                 }
-                if let Some(scaled_icon) = ctx.pin_icon_cache.get(&cache_key) {
-                    ctx.pm.draw_pixmap(
-                        ix.round() as i32,
-                        iy.round() as i32,
-                        scaled_icon.as_ref(),
-                        &PixmapPaint {
-                            blend_mode: BlendMode::SourceOver,
-                            ..PixmapPaint::default()
-                        },
-                        Transform::identity(),
-                        None,
-                    );
+                if let Some(Some(scaled_icon)) = ctx.pin_icon_cache.get(&cache_key) {
+                    blit(ctx.pm, scaled_icon, ix.round() as i32, iy.round() as i32);
                 }
                 if let Some(ir) = rounded_rect(
                     ix + 0.5 * s,
@@ -3183,29 +3008,7 @@ impl LauncherState {
                 );
 
                 if custom_icon.is_some() {
-                    let st_rst = ctx.push_hit(
-                        rx_rst,
-                        by,
-                        rx_rst + bsz,
-                        by + bsz,
-                        Action::ResetPinIcon(i),
-                    );
-                    draw_icon_only_button(
-                        ctx.pm,
-                        rx_rst,
-                        by,
-                        bsz,
-                        if st_rst.pressed {
-                            ctx.c.pressed
-                        } else if st_rst.hovered {
-                            ctx.c.pill_hover
-                        } else {
-                            ctx.c.pill_bg
-                        },
-                        ctx.c.text,
-                        s,
-                        ActionIcon::Restart,
-                    );
+                    ctx.icon_button(rx_rst, by, bsz, ActionIcon::Restart, Action::ResetPinIcon(i));
                 }
 
                 let st_img =
@@ -3234,64 +3037,12 @@ impl LauncherState {
                 );
 
                 if i > 0 {
-                    let st = ctx.push_hit(rx_up, by, rx_up + bsz, by + bsz, Action::MovePinUp(i));
-                    draw_icon_only_button(
-                        ctx.pm,
-                        rx_up,
-                        by,
-                        bsz,
-                        if st.pressed {
-                            ctx.c.pressed
-                        } else if st.hovered {
-                            ctx.c.pill_hover
-                        } else {
-                            ctx.c.pill_bg
-                        },
-                        ctx.c.text,
-                        s,
-                        ActionIcon::Up,
-                    );
+                    ctx.icon_button(rx_up, by, bsz, ActionIcon::Up, Action::MovePinUp(i));
                 }
                 if i + 1 < pin_count {
-                    let st = ctx.push_hit(rx_dn, by, rx_dn + bsz, by + bsz, Action::MovePinDown(i));
-                    draw_icon_only_button(
-                        ctx.pm,
-                        rx_dn,
-                        by,
-                        bsz,
-                        if st.pressed {
-                            ctx.c.pressed
-                        } else if st.hovered {
-                            ctx.c.pill_hover
-                        } else {
-                            ctx.c.pill_bg
-                        },
-                        ctx.c.text,
-                        s,
-                        ActionIcon::Down,
-                    );
+                    ctx.icon_button(rx_dn, by, bsz, ActionIcon::Down, Action::MovePinDown(i));
                 }
-                let st_x = ctx.push_hit(rx_del, by, rx_del + bsz, by + bsz, Action::RemovePin(i));
-                draw_icon_only_button(
-                    ctx.pm,
-                    rx_del,
-                    by,
-                    bsz,
-                    if st_x.pressed {
-                        Color::from_rgba8(225, 52, 42, 255)
-                    } else if st_x.hovered {
-                        ctx.c.red
-                    } else {
-                        ctx.c.red_soft
-                    },
-                    if st_x.hovered || st_x.pressed {
-                        Color::WHITE
-                    } else {
-                        ctx.c.red_text
-                    },
-                    s,
-                    ActionIcon::Close,
-                );
+                ctx.danger_icon_button(rx_del, by, bsz, Action::RemovePin(i));
             }
         }
         y += card2_h;
@@ -3332,21 +3083,7 @@ impl LauncherState {
         );
         ctx.draw_divider(x + 16.0 * s, y + row_h * 2.0, w - 32.0 * s);
 
-        let h_t = self.sliders.display(SliderKind::MenuBarHeight);
-        let h_dragging = self
-            .dragging_slider
-            .is_some_and(|d| d.kind == SliderKind::MenuBarHeight);
-        ctx.draw_slider_row(
-            x,
-            y + row_h * 2.0,
-            w,
-            slider_h,
-            "Bar Height",
-            &format!("{} px", self.cfg.menu_bar.height),
-            h_t,
-            SliderKind::MenuBarHeight,
-            h_dragging,
-        );
+        self.draw_slider_row(ctx, x, y + row_h * 2.0, w, "Bar Height", &format!("{} px", self.cfg.menu_bar.height), SliderKind::MenuBarHeight);
         y += card1_h + 16.0 * s;
 
         ctx.section_label(x, y, "Clock Format");
@@ -3479,13 +3216,7 @@ impl LauncherState {
             btn_h,
             "Refresh",
             11.5 * s,
-            if st_ref.pressed {
-                ctx.c.pressed
-            } else if st_ref.hovered {
-                ctx.c.pill_hover
-            } else {
-                ctx.c.pill_bg
-            },
+            ctx.c.pill(st_ref),
             ctx.c.text,
             s,
             ActionIcon::Restart,
@@ -3558,7 +3289,7 @@ impl LauncherState {
                 icon_px,
                 ctx.c.is_dark as u8,
             );
-            if !ctx.pin_icon_cache.contains_key(&cache_key) {
+            if on_screen(ctx.pm, iy, icon_px as f32) && !ctx.pin_icon_cache.contains_key(&cache_key) {
                 let preview = if let Some(ref cpath) = row.custom_icon {
                     if is_menubar {
                         load_custom_menubar_icon(cpath, icon_px, ctx.c.text, None, row.custom_icon_template)
@@ -3587,22 +3318,10 @@ impl LauncherState {
                         }
                     })
                 };
-                if let Some(pm_icon) = preview {
-                    ctx.pin_icon_cache.insert(cache_key.clone(), pm_icon);
-                }
+                ctx.pin_icon_cache.insert(cache_key.clone(), preview);
             }
-            if let Some(pm_icon) = ctx.pin_icon_cache.get(&cache_key) {
-                ctx.pm.draw_pixmap(
-                    ix.round() as i32,
-                    iy.round() as i32,
-                    pm_icon.as_ref(),
-                    &PixmapPaint {
-                        blend_mode: BlendMode::SourceOver,
-                        ..PixmapPaint::default()
-                    },
-                    Transform::identity(),
-                    None,
-                );
+            if let Some(Some(pm_icon)) = ctx.pin_icon_cache.get(&cache_key) {
+                blit(ctx.pm, pm_icon, ix.round() as i32, iy.round() as i32);
             } else {
                 if let Some(badge) = rounded_rect(ix, iy, icon_px as f32, icon_px as f32, 5.0 * s) {
                     fill_path(ctx.pm, &badge, ctx.c.pill_bg);
@@ -3656,139 +3375,35 @@ impl LauncherState {
 
             if !row.is_running {
                 let bx = cursor_r - bsz;
-                let st_x = ctx.push_hit(bx, by, bx + bsz, by + bsz, Action::RemoveTrayRule(i));
-                draw_icon_only_button(
-                    ctx.pm,
-                    bx,
-                    by,
-                    bsz,
-                    if st_x.pressed {
-                        Color::from_rgba8(225, 52, 42, 255)
-                    } else if st_x.hovered {
-                        ctx.c.red
-                    } else {
-                        ctx.c.red_soft
-                    },
-                    if st_x.hovered || st_x.pressed {
-                        Color::WHITE
-                    } else {
-                        ctx.c.red_text
-                    },
-                    s,
-                    ActionIcon::Close,
-                );
+                ctx.danger_icon_button(bx, by, bsz, Action::RemoveTrayRule(i));
                 cursor_r = bx - gap;
             }
 
             if is_menubar {
+                let dim = ctx.c.text_dim;
+                let disabled_col = Color::from_rgba(dim.red(), dim.green(), dim.blue(), 0.35).unwrap_or(dim);
                 let can_down = i + 1 < pinned_count;
                 let dn_x = cursor_r - bsz;
                 if can_down {
-                    let st_dn =
-                        ctx.push_hit(dn_x, by, dn_x + bsz, by + bsz, Action::MoveTrayDown(i));
-                    draw_icon_only_button(
-                        ctx.pm,
-                        dn_x,
-                        by,
-                        bsz,
-                        if st_dn.pressed {
-                            ctx.c.pressed
-                        } else if st_dn.hovered {
-                            ctx.c.pill_hover
-                        } else {
-                            ctx.c.pill_bg
-                        },
-                        ctx.c.text,
-                        s,
-                        ActionIcon::Down,
-                    );
+                    ctx.icon_button(dn_x, by, bsz, ActionIcon::Down, Action::MoveTrayDown(i));
                 } else {
-                    draw_icon_only_button(
-                        ctx.pm,
-                        dn_x,
-                        by,
-                        bsz,
-                        ctx.c.pill_bg,
-                        Color::from_rgba(
-                            ctx.c.text_dim.red(),
-                            ctx.c.text_dim.green(),
-                            ctx.c.text_dim.blue(),
-                            0.35,
-                        )
-                        .unwrap_or(ctx.c.text_dim),
-                        s,
-                        ActionIcon::Down,
-                    );
+                    draw_icon_only_button(ctx.pm, dn_x, by, bsz, ctx.c.pill_bg, disabled_col, s, ActionIcon::Down);
                 }
                 cursor_r = dn_x - gap;
 
                 let can_up = i > 0;
                 let up_x = cursor_r - bsz;
                 if can_up {
-                    let st_up =
-                        ctx.push_hit(up_x, by, up_x + bsz, by + bsz, Action::MoveTrayUp(i));
-                    draw_icon_only_button(
-                        ctx.pm,
-                        up_x,
-                        by,
-                        bsz,
-                        if st_up.pressed {
-                            ctx.c.pressed
-                        } else if st_up.hovered {
-                            ctx.c.pill_hover
-                        } else {
-                            ctx.c.pill_bg
-                        },
-                        ctx.c.text,
-                        s,
-                        ActionIcon::Up,
-                    );
+                    ctx.icon_button(up_x, by, bsz, ActionIcon::Up, Action::MoveTrayUp(i));
                 } else {
-                    draw_icon_only_button(
-                        ctx.pm,
-                        up_x,
-                        by,
-                        bsz,
-                        ctx.c.pill_bg,
-                        Color::from_rgba(
-                            ctx.c.text_dim.red(),
-                            ctx.c.text_dim.green(),
-                            ctx.c.text_dim.blue(),
-                            0.35,
-                        )
-                        .unwrap_or(ctx.c.text_dim),
-                        s,
-                        ActionIcon::Up,
-                    );
+                    draw_icon_only_button(ctx.pm, up_x, by, bsz, ctx.c.pill_bg, disabled_col, s, ActionIcon::Up);
                 }
                 cursor_r = up_x - gap;
             }
 
             if has_custom {
                 let rst_x = cursor_r - bsz;
-                let st_rst = ctx.push_hit(
-                    rst_x,
-                    by,
-                    rst_x + bsz,
-                    by + bsz,
-                    Action::ResetTrayCustomIcon(i),
-                );
-                draw_icon_only_button(
-                    ctx.pm,
-                    rst_x,
-                    by,
-                    bsz,
-                    if st_rst.pressed {
-                        ctx.c.pressed
-                    } else if st_rst.hovered {
-                        ctx.c.pill_hover
-                    } else {
-                        ctx.c.pill_bg
-                    },
-                    ctx.c.text,
-                    s,
-                    ActionIcon::Restart,
-                );
+                ctx.icon_button(rst_x, by, bsz, ActionIcon::Restart, Action::ResetTrayCustomIcon(i));
                 cursor_r = rst_x - gap;
             }
 
@@ -3913,55 +3528,9 @@ impl LauncherState {
         let reload_x = x + w - reload_w;
         let open_x = reload_x - 8.0 * s - open_w;
 
-        let st_open = ctx.push_hit(
-            open_x,
-            hdr_y,
-            open_x + open_w,
-            hdr_y + btn_h,
-            Action::OpenPluginsFolder,
-        );
-        draw_pill_button(
-            ctx.pm,
-            open_x,
-            hdr_y,
-            open_w,
-            btn_h,
-            "Open Folder",
-            11.5 * s,
-            if st_open.pressed {
-                ctx.c.pressed
-            } else if st_open.hovered {
-                ctx.c.pill_hover
-            } else {
-                ctx.c.pill_bg
-            },
-            ctx.c.text,
-        );
+        ctx.pill_button(open_x, hdr_y, open_w, btn_h, "Open Folder", 11.5 * s, Action::OpenPluginsFolder);
 
-        let st_rel = ctx.push_hit(
-            reload_x,
-            hdr_y,
-            reload_x + reload_w,
-            hdr_y + btn_h,
-            Action::ReloadPlugins,
-        );
-        draw_pill_button(
-            ctx.pm,
-            reload_x,
-            hdr_y,
-            reload_w,
-            btn_h,
-            "Reload",
-            11.5 * s,
-            if st_rel.pressed {
-                ctx.c.pressed
-            } else if st_rel.hovered {
-                ctx.c.pill_hover
-            } else {
-                ctx.c.pill_bg
-            },
-            ctx.c.text,
-        );
+        ctx.pill_button(reload_x, hdr_y, reload_w, btn_h, "Reload", 11.5 * s, Action::ReloadPlugins);
 
         y += 34.0 * s;
         let master_h = 52.0 * s;
@@ -4153,43 +3722,15 @@ impl LauncherState {
         );
         ctx.draw_divider(x + 16.0 * s, y + row_h + seg_h, w - 32.0 * s);
 
-        let w_t = self.sliders.display(SliderKind::NotchWidth);
-        let w_dragging = self
-            .dragging_slider
-            .is_some_and(|d| d.kind == SliderKind::NotchWidth);
-        ctx.draw_slider_row(
-            x,
-            y + row_h + seg_h,
-            w,
-            slider_h,
-            "Compact Width",
-            &format!("{} px", self.cfg.notch.width),
-            w_t,
-            SliderKind::NotchWidth,
-            w_dragging,
-        );
+        self.draw_slider_row(ctx, x, y + row_h + seg_h, w, "Compact Width", &format!("{} px", self.cfg.notch.width), SliderKind::NotchWidth);
         ctx.draw_divider(x + 16.0 * s, y + row_h + seg_h + slider_h, w - 32.0 * s);
 
-        let h_t = self.sliders.display(SliderKind::NotchHeight);
-        let h_dragging = self
-            .dragging_slider
-            .is_some_and(|d| d.kind == SliderKind::NotchHeight);
         let h_label = if self.cfg.notch.height <= 0 {
             "Auto".to_string()
         } else {
             format!("{} px", self.cfg.notch.height)
         };
-        ctx.draw_slider_row(
-            x,
-            y + row_h + seg_h + slider_h,
-            w,
-            slider_h,
-            "Compact Height",
-            &h_label,
-            h_t,
-            SliderKind::NotchHeight,
-            h_dragging,
-        );
+        self.draw_slider_row(ctx, x, y + row_h + seg_h + slider_h, w, "Compact Height", &h_label, SliderKind::NotchHeight);
         y += card1_h + 18.0 * s;
 
         ctx.section_label(x, y, "Features");
@@ -4434,24 +3975,7 @@ impl LauncherState {
         let bh = 30.0 * s;
         let bx = x + w - 16.0 * s - bw;
         let by = sy + (rec_h - bh) * 0.5;
-        let st = ctx.push_hit(bx, by, bx + bw, by + bh, Action::RestoreTaskbar);
-        draw_pill_button(
-            ctx.pm,
-            bx,
-            by,
-            bw,
-            bh,
-            "Restore Taskbar",
-            12.0 * s,
-            if st.pressed {
-                ctx.c.pressed
-            } else if st.hovered {
-                ctx.c.pill_hover
-            } else {
-                ctx.c.pill_bg
-            },
-            ctx.c.text,
-        );
+        ctx.pill_button(bx, by, bw, bh, "Restore Taskbar", 12.0 * s, Action::RestoreTaskbar);
         y += rec_h + 18.0 * s;
 
         ctx.section_label(x, y, "Files & Diagnostics");
@@ -4488,60 +4012,9 @@ impl LauncherState {
         let fx2 = fx1 + fbw + gap;
         let fx3 = fx2 + fbw + gap;
 
-        let st1 = ctx.push_hit(fx1, fby, fx1 + fbw, fby + fbh, Action::OpenConfigFile);
-        draw_pill_button(
-            ctx.pm,
-            fx1,
-            fby,
-            fbw,
-            fbh,
-            "Open config.json",
-            11.5 * s,
-            if st1.pressed {
-                ctx.c.pressed
-            } else if st1.hovered {
-                ctx.c.pill_hover
-            } else {
-                ctx.c.pill_bg
-            },
-            ctx.c.text,
-        );
-        let st2 = ctx.push_hit(fx2, fby, fx2 + fbw, fby + fbh, Action::OpenDataFolder);
-        draw_pill_button(
-            ctx.pm,
-            fx2,
-            fby,
-            fbw,
-            fbh,
-            "Open Data Folder",
-            11.5 * s,
-            if st2.pressed {
-                ctx.c.pressed
-            } else if st2.hovered {
-                ctx.c.pill_hover
-            } else {
-                ctx.c.pill_bg
-            },
-            ctx.c.text,
-        );
-        let st3 = ctx.push_hit(fx3, fby, fx3 + fbw, fby + fbh, Action::OpenLogFile);
-        draw_pill_button(
-            ctx.pm,
-            fx3,
-            fby,
-            fbw,
-            fbh,
-            "Open Log File",
-            11.5 * s,
-            if st3.pressed {
-                ctx.c.pressed
-            } else if st3.hovered {
-                ctx.c.pill_hover
-            } else {
-                ctx.c.pill_bg
-            },
-            ctx.c.text,
-        );
+        ctx.pill_button(fx1, fby, fbw, fbh, "Open config.json", 11.5 * s, Action::OpenConfigFile);
+        ctx.pill_button(fx2, fby, fbw, fbh, "Open Data Folder", 11.5 * s, Action::OpenDataFolder);
+        ctx.pill_button(fx3, fby, fbw, fbh, "Open Log File", 11.5 * s, Action::OpenLogFile);
         y += file_h + 18.0 * s;
 
         ctx.section_label(x, y, "Reset");
@@ -4708,13 +4181,7 @@ impl LauncherState {
                 bh,
                 "Update Now",
                 12.0 * s,
-                if st.pressed {
-                    ctx.c.accent_pressed
-                } else if st.hovered {
-                    ctx.c.accent_hover
-                } else {
-                    ctx.c.accent
-                },
+                ctx.c.accent_btn(st),
                 Color::WHITE,
             );
         } else if let Some(frac) = progress_frac {
@@ -4857,24 +4324,7 @@ impl LauncherState {
             UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error(_) => {
                 let bw = 138.0 * s;
                 let bx = x + w - 16.0 * s - bw;
-                let st = ctx.push_hit(bx, by, bx + bw, by + bh, Action::CheckForUpdates);
-                draw_pill_button(
-                    ctx.pm,
-                    bx,
-                    by,
-                    bw,
-                    bh,
-                    "Check for Updates",
-                    12.0 * s,
-                    if st.pressed {
-                        ctx.c.pressed
-                    } else if st.hovered {
-                        ctx.c.pill_hover
-                    } else {
-                        ctx.c.pill_bg
-                    },
-                    ctx.c.text,
-                );
+                ctx.pill_button(bx, by, bw, bh, "Check for Updates", 12.0 * s, Action::CheckForUpdates);
             }
             UpdateStatus::Checking => {
                 let bw = 104.0 * s;
@@ -4898,24 +4348,7 @@ impl LauncherState {
                 let upd_x = x + w - 16.0 * s - upd_w;
                 let notes_x = upd_x - gap - notes_w;
 
-                let st_n = ctx.push_hit(notes_x, by, notes_x + notes_w, by + bh, Action::OpenReleasePage);
-                draw_pill_button(
-                    ctx.pm,
-                    notes_x,
-                    by,
-                    notes_w,
-                    bh,
-                    "Notes",
-                    12.0 * s,
-                    if st_n.pressed {
-                        ctx.c.pressed
-                    } else if st_n.hovered {
-                        ctx.c.pill_hover
-                    } else {
-                        ctx.c.pill_bg
-                    },
-                    ctx.c.text,
-                );
+                ctx.pill_button(notes_x, by, notes_w, bh, "Notes", 12.0 * s, Action::OpenReleasePage);
 
                 let st_u = ctx.push_hit(upd_x, by, upd_x + upd_w, by + bh, Action::InstallUpdate);
                 draw_pill_button(
@@ -4926,13 +4359,7 @@ impl LauncherState {
                     bh,
                     "Update Now",
                     12.0 * s,
-                    if st_u.pressed {
-                        ctx.c.accent_pressed
-                    } else if st_u.hovered {
-                        ctx.c.accent_hover
-                    } else {
-                        ctx.c.accent
-                    },
+                    ctx.c.accent_btn(st_u),
                     Color::WHITE,
                 );
             }
@@ -5000,7 +4427,7 @@ struct ContentCtx<'a> {
     next_id: u32,
     scroll_y: f32,
     toggle_anim: &'a HashMap<ToggleKey, f32>,
-    pin_icon_cache: &'a mut HashMap<String, Pixmap>,
+    pin_icon_cache: &'a mut HashMap<String, Option<Pixmap>>,
 }
 
 impl<'a> ContentCtx<'a> {
@@ -5018,6 +4445,23 @@ impl<'a> ContentCtx<'a> {
             id,
         });
         BtnInteraction { hovered, pressed }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pill_button(&mut self, x: f32, y: f32, w: f32, h: f32, label: &str, font_px: f32, action: Action) {
+        let st = self.push_hit(x, y, x + w, y + h, action);
+        draw_pill_button(self.pm, x, y, w, h, label, font_px, self.c.pill(st), self.c.text);
+    }
+
+    fn icon_button(&mut self, x: f32, y: f32, sz: f32, icon: ActionIcon, action: Action) {
+        let st = self.push_hit(x, y, x + sz, y + sz, action);
+        draw_icon_only_button(self.pm, x, y, sz, self.c.pill(st), self.c.text, self.s, icon);
+    }
+
+    fn danger_icon_button(&mut self, x: f32, y: f32, sz: f32, action: Action) {
+        let st = self.push_hit(x, y, x + sz, y + sz, action);
+        let (bg, fg) = (self.c.danger(st), self.c.danger_text(st));
+        draw_icon_only_button(self.pm, x, y, sz, bg, fg, self.s, ActionIcon::Close);
     }
 
     fn section_label(&mut self, x: f32, y: f32, text: &str) {
@@ -5233,84 +4677,6 @@ impl<'a> ContentCtx<'a> {
             );
         }
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_slider_row(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        _h: f32,
-        title: &str,
-        value_label: &str,
-        frac: f32,
-        kind: SliderKind,
-        is_dragging: bool,
-    ) {
-        let s = self.s;
-        let sy = y - self.scroll_y;
-        draw_text(
-            self.pm,
-            title,
-            x + 16.0 * s,
-            sy + 12.0 * s,
-            13.0 * s,
-            FontKind::Medium,
-            self.c.text,
-        );
-        let (vw, _) = measure(value_label, 12.0 * s, FontKind::Medium);
-        draw_text(
-            self.pm,
-            value_label,
-            x + w - 16.0 * s - vw,
-            sy + 12.5 * s,
-            12.0 * s,
-            FontKind::Medium,
-            self.c.accent_text,
-        );
-
-        let track_x0 = x + 16.0 * s;
-        let track_x1 = x + w - 16.0 * s;
-        let track_w = (track_x1 - track_x0).max(10.0);
-        let track_h = 5.0 * s;
-        let track_y = sy + 37.5 * s;
-        let st = self.push_hit(
-            track_x0 - 8.0 * s,
-            track_y - 10.0 * s,
-            track_x1 + 8.0 * s,
-            track_y + 15.0 * s,
-            Action::SetSlider(kind, track_x0, track_x1),
-        );
-
-        if let Some(bg) = rounded_rect(track_x0, track_y, track_w, track_h, track_h * 0.5) {
-            fill_path(self.pm, &bg, self.c.toggle_off);
-        }
-        let clamped_frac = frac.clamp(0.0, 1.0);
-        let fill_w = (track_w * clamped_frac).max(track_h);
-        if let Some(fl) = rounded_rect(track_x0, track_y, fill_w, track_h, track_h * 0.5) {
-            fill_path(self.pm, &fl, self.c.accent);
-        }
-        let knob_cx = track_x0 + track_w * clamped_frac;
-        let knob_cy = track_y + track_h * 0.5;
-        // Wide capsule knob that swells while held
-        let grow = if is_dragging || st.pressed {
-            2.0 * s
-        } else if st.hovered {
-            1.0 * s
-        } else {
-            0.0
-        };
-        let kw = 24.0 * s + grow * 2.0;
-        let kh = 15.0 * s + grow;
-        let knob = |dy: f32| rounded_rect(knob_cx - kw * 0.5, knob_cy - kh * 0.5 + dy, kw, kh, kh * 0.5);
-        if let Some(sh) = knob(1.0 * s) {
-            fill_path(self.pm, &sh, Color::from_rgba8(0, 0, 0, 56));
-        }
-        if let Some(kb) = knob(0.0) {
-            fill_path(self.pm, &kb, Color::WHITE);
-            stroke_path(self.pm, &kb, Color::from_rgba8(0, 0, 0, 32), 0.8 * s);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5343,6 +4709,44 @@ enum ActionIcon {
     Down,
     Close,
     Image,
+}
+
+thread_local! {
+    /// Finished button and tab icons, keyed by (icon, size, scale, colour).
+    static VECTOR_ICONS: RefCell<HashMap<(u8, u32, u32, u32), Pixmap>> = RefCell::new(HashMap::new());
+}
+
+/// Draws a `px` square 4x-supersampled icon, reusing the pixels from last time when `key` was drawn before.
+#[allow(clippy::too_many_arguments)]
+fn draw_cached_icon(
+    pm: &mut Pixmap,
+    icon: u8,
+    x: i32,
+    y: i32,
+    px: u32,
+    scale: f32,
+    col: Color,
+    draw: impl FnOnce(&mut Pixmap),
+) {
+    if !on_screen(pm, y as f32, px as f32) {
+        return;
+    }
+    let c = col.to_color_u8();
+    let key = (icon, px, scale.to_bits(), u32::from_le_bytes([c.red(), c.green(), c.blue(), c.alpha()]));
+    VECTOR_ICONS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if !cache.contains_key(&key) {
+            let Some(mut done) = Pixmap::new(px, px) else {
+                return;
+            };
+            draw_ssaa_4x(&mut done, 0, 0, px, px, draw);
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+            cache.insert(key, done);
+        }
+        blit(pm, &cache[&key], x, y);
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5441,7 +4845,7 @@ fn draw_action_icon_ssaa(
     let k = 4.0;
     let u = px as f32 * k;
     let stroke_w = 1.75 * scale * k;
-    draw_ssaa_4x(pm, x.round() as i32, y.round() as i32, px, px, |hi| match icon {
+    draw_cached_icon(pm, icon as u8, x.round() as i32, y.round() as i32, px, scale, col, |hi| match icon {
         ActionIcon::Play => {
             // Play triangle shifted +1*scale*k toward its point for optical centering
             let ox = 1.0 * scale * k;
@@ -5586,7 +4990,7 @@ fn draw_tab_icon(
     // Match icon stroke to adjacent text weight: 1.5px Medium (inactive) vs 2.0px Bold (active)
     let sw = if active { 2.0 } else { 1.5 } * scale * k;
 
-    draw_ssaa_4x(pm, x.round() as i32, y.round() as i32, px, px, |hi| match tab {
+    draw_cached_icon(pm, 100 + tab as u8 * 2 + active as u8, x.round() as i32, y.round() as i32, px, scale, col, |hi| match tab {
         Tab::General => {
             let th = u * 0.26;
             if active {
@@ -5698,10 +5102,67 @@ fn draw_tab_icon(
     });
 }
 
+/// Whether any row of `y..y + h` lands on `pm` (with a little room for soft edges).
+fn on_screen(pm: &Pixmap, y: f32, h: f32) -> bool {
+    y + h > -4.0 && y < pm.height() as f32 + 4.0
+}
+
+/// Draws `src` over `dst`; the same result as `draw_pixmap` at a whole-pixel position, many times faster.
+fn blit(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
+    let (dw, dh) = (dst.width() as i32, dst.height() as i32);
+    let (sw, sh) = (src.width() as i32, src.height() as i32);
+    let (x0, x1) = (x.max(0), (x + sw).min(dw));
+    if x0 >= x1 {
+        return;
+    }
+    let len = (x1 - x0) as usize * 4;
+    for row in y.max(0)..(y + sh).min(dh) {
+        let from = (((row - y) * sw + x0 - x) * 4) as usize;
+        let to = ((row * dw + x0) * 4) as usize;
+        blit_row(&mut dst.data_mut()[to..to + len], &src.data()[from..from + len]);
+    }
+}
+
+/// Four pixels at a time, so the compiler can use vector instructions.
+fn blit_row(dst: &mut [u8], src: &[u8]) {
+    let whole = src.len() / 16 * 16;
+    let (d4, d_rest) = dst.split_at_mut(whole);
+    let (s4, s_rest) = src.split_at(whole);
+    for (d, s) in d4.chunks_exact_mut(16).zip(s4.chunks_exact(16)) {
+        if s == [0; 16] {
+            continue;
+        }
+        let mut keep = [0u16; 16];
+        for (k, px) in keep.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
+            k.fill(255 - px[3] as u16);
+        }
+        for i in 0..16 {
+            d[i] = over(d[i], s[i], keep[i]);
+        }
+    }
+    for (d, s) in d_rest.chunks_exact_mut(4).zip(s_rest.chunks_exact(4)) {
+        let keep = 255 - s[3] as u16;
+        for (d, s) in d.iter_mut().zip(s) {
+            *d = over(*d, *s, keep);
+        }
+    }
+}
+
+/// One premultiplied channel over another; `keep` is 255 minus the top pixel's alpha.
+#[inline(always)]
+fn over(under: u8, top: u8, keep: u16) -> u8 {
+    // Rounded division by 255
+    let v = under as u16 * keep + 128;
+    top.wrapping_add(((v + (v >> 8)) >> 8) as u8)
+}
+
 /// Liquid glass surface: tint, a soft sheen along the top, and a rim that catches light.
 fn glass(pm: &mut Pixmap, path: &tiny_skia::Path, tint: Color, scale: f32) {
-    fill_path(pm, path, tint);
     let b = path.bounds();
+    if !on_screen(pm, b.top(), b.height()) {
+        return;
+    }
+    fill_path(pm, path, tint);
     let sheen_h = (b.height() * 0.55).min(34.0 * scale);
     let sheen = LinearGradient::new(
         Point::from_xy(0.0, b.top()),
@@ -5713,9 +5174,12 @@ fn glass(pm: &mut Pixmap, path: &tiny_skia::Path, tint: Color, scale: f32) {
         SpreadMode::Pad,
         Transform::identity(),
     );
-    if let Some(shader) = sheen {
+    // The sheen is clear below `sheen_h`, so only the rows above it are worth shading.
+    let (w, rows) = (pm.width(), ((b.top() + sheen_h).ceil().max(0.0) as u32 + 1).min(pm.height()));
+    let top = PixmapMut::from_bytes(&mut pm.data_mut()[..(w * rows * 4) as usize], w, rows);
+    if let (Some(shader), Some(mut top)) = (sheen, top) {
         let paint = Paint { shader, anti_alias: true, ..Paint::default() };
-        pm.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
+        top.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
     }
     stroke_rim(pm, path, scale);
 }
@@ -5756,9 +5220,13 @@ fn paint_window_glass(w: u32, h: u32, c: &LauncherColors) -> Option<Pixmap> {
     for (x, y, r) in [(wf * 0.12, 0.0, wf * 0.62), (wf * 0.95, hf, wf * 0.55)] {
         let at = Point::from_xy(x, y);
         let stops = vec![GradientStop::new(0.0, c.glow), GradientStop::new(1.0, clear)];
-        if let Some(shader) = RadialGradient::new(at, at, r, stops, SpreadMode::Pad, Transform::identity()) {
+        // The glow is clear past its radius, so only shade the square around it.
+        let near = tiny_skia::Rect::from_ltrb((x - r).floor(), (y - r).floor(), (x + r).ceil(), (y + r).ceil())
+            .and_then(|sq| sq.intersect(&full));
+        let shader = RadialGradient::new(at, at, r, stops, SpreadMode::Pad, Transform::identity());
+        if let (Some(shader), Some(near)) = (shader, near) {
             let paint = Paint { shader, ..Paint::default() };
-            pm.fill_rect(full, &paint, Transform::identity(), None);
+            pm.fill_rect(near, &paint, Transform::identity(), None);
         }
     }
     Some(pm)
@@ -5774,9 +5242,14 @@ fn frost(pm: &mut Pixmap, path: &tiny_skia::Path, radius: usize) {
     };
     let (w, h) = (under.width() as usize, under.height() as usize);
     // Two passes each way is close enough to a soft blur.
+    let mut tmp = vec![0u8; under.data().len()];
+    let mut turned = tmp.clone();
     for _ in 0..2 {
-        box_blur(under.data_mut(), w, h, 4, w * 4, radius);
-        box_blur(under.data_mut(), h, w, w * 4, 4, radius);
+        // Sideways first, by turning the image, as blurring down the rows is far quicker.
+        transpose(under.data(), &mut turned, w);
+        blur_down(&turned, &mut tmp, h * 4, radius);
+        transpose(&tmp, &mut turned, h);
+        blur_down(&turned, under.data_mut(), w * 4, radius);
     }
     let shader = Pattern::new(
         under.as_ref(),
@@ -5789,29 +5262,34 @@ fn frost(pm: &mut Pixmap, path: &tiny_skia::Path, radius: usize) {
     pm.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
 }
 
-/// Averages each RGBA pixel over `radius` neighbours along one axis: `lines` runs of `len` pixels,
-/// `step` bytes between pixels and `line_step` bytes between runs. Edges repeat.
-fn box_blur(data: &mut [u8], len: usize, lines: usize, step: usize, line_step: usize, radius: usize) {
-    if len == 0 {
-        return;
-    }
+/// Averages every byte with its `radius` neighbours above and below, in rows of `row_len` bytes.
+/// Edges repeat.
+fn blur_down(src: &[u8], dst: &mut [u8], row_len: usize, radius: usize) {
     let n = (radius * 2 + 1) as u32;
-    let mut run = vec![0u8; len];
-    for line in 0..lines {
-        for ch in 0..4 {
-            let base = line * line_step + ch;
-            for (i, v) in run.iter_mut().enumerate() {
-                *v = data[base + i * step];
-            }
-            let mut sum = run[0] as u32 * (radius as u32 + 1);
-            for i in 1..=radius {
-                sum += run[i.min(len - 1)] as u32;
-            }
-            for i in 0..len {
-                data[base + i * step] = ((sum + n / 2) / n) as u8;
-                sum += run[(i + radius + 1).min(len - 1)] as u32;
-                sum -= run[i.saturating_sub(radius)] as u32;
-            }
+    // Multiply and shift instead of dividing; exact for any radius under 90.
+    let inv = (1u32 << 23) / n + 1;
+    let last = src.len() / row_len - 1;
+    // A whole row at a time, so memory is read in order.
+    let row = |y: usize| &src[y.min(last) * row_len..][..row_len];
+    let mut sums: Vec<u32> = row(0).iter().map(|&v| v as u32 * (radius as u32 + 1)).collect();
+    for y in 1..=radius {
+        sums.iter_mut().zip(row(y)).for_each(|(s, &v)| *s += v as u32);
+    }
+    for (y, out) in dst.chunks_exact_mut(row_len).enumerate() {
+        let (enter, leave) = (row(y + radius + 1), row(y.saturating_sub(radius)));
+        for (((o, s), &e), &l) in out.iter_mut().zip(&mut sums).zip(enter).zip(leave) {
+            *o = (((*s + n / 2) * inv) >> 23) as u8;
+            *s = *s + e as u32 - l as u32;
+        }
+    }
+}
+
+/// Swaps rows and columns of an RGBA image `w` pixels wide.
+fn transpose(src: &[u8], dst: &mut [u8], w: usize) {
+    let h = src.len() / 4 / w;
+    for (x, col) in dst.chunks_exact_mut(h * 4).enumerate() {
+        for (px, row) in col.chunks_exact_mut(4).zip(src.chunks_exact(w * 4)) {
+            px.copy_from_slice(&row[x * 4..x * 4 + 4]);
         }
     }
 }
@@ -5849,69 +5327,61 @@ unsafe extern "system" fn launcher_wndproc(
     match msg {
         WM_APP_FRAME => {
             frameclock::mark_consumed();
-            let keep = LAUNCHER.with(|l| {
-                let Ok(mut guard) = l.try_borrow_mut() else {
-                    return false;
-                };
-                let Some(s) = guard.as_mut() else {
-                    return false;
-                };
+            let keep = with_state(|s| {
                 let now = Instant::now();
                 let dt = now
                     .duration_since(s.last_frame)
                     .as_secs_f32()
                     .clamp(0.001, 0.05);
                 s.last_frame = now;
-                let (anim_changed, scroll_changed, still_anim) = s.step_animations(dt);
-                if s.needs_render || anim_changed {
-                    s.needs_render = false;
+                let (page_changed, nav_changed, scroll_changed, still_anim) = s.step_animations(dt);
+                if s.needs_render || page_changed {
                     s.render();
                     if scroll_changed {
                         s.sync_hover_at_last_mouse();
                     }
+                } else if nav_changed {
+                    s.render_nav();
                 }
-                still_anim || s.dragging_slider.is_some() || s.dragging_scrollbar.is_some()
-            });
+                still_anim || s.needs_render || s.dragging_slider.is_some() || s.dragging_scrollbar.is_some()
+            })
+            .unwrap_or(false);
             frameclock::set_animating(keep);
             LRESULT(0)
         }
         WM_TIMER => {
             if wparam.0 == TIMER_STATUS {
-                let dialog_status = LAUNCHER.with(|l| {
-                    if let Ok(mut guard) = l.try_borrow_mut() {
-                        if let Some(s) = guard.as_mut() {
-                            return s.on_timer();
-                        }
-                    }
-                    None
-                });
+                let dialog_status = with_state(|s| s.on_timer()).flatten();
                 if let Some(status) = dialog_status {
                     if updater::show_check_result_dialog(hwnd, &status) {
                         updater::start_install(true, Some(hwnd.0 as isize));
-                        LAUNCHER.with(|l| {
-                            if let Ok(mut guard) = l.try_borrow_mut() {
-                                if let Some(s) = guard.as_mut() {
-                                    s.update_status = updater::current_status();
-                                    s.render();
-                                }
-                            }
+                        with_state(|s| {
+                            s.update_status = updater::current_status();
+                            s.render();
                         });
                     }
                 }
             } else if wparam.0 == TIMER_TRAY_REFRESH {
                 let _ = KillTimer(hwnd, TIMER_TRAY_REFRESH);
-                LAUNCHER.with(|l| {
-                    if let Ok(mut guard) = l.try_borrow_mut() {
-                        if let Some(s) = guard.as_mut() {
-                            s.runtime_tray = systray::load_runtime_tray_snapshot();
-                            s.clear_tray_icon_cache();
-                            s.rebuild_tray_rows();
-                            s.render();
-                        }
-                    }
+                with_state(|s| {
+                    s.runtime_tray = systray::load_runtime_tray_snapshot();
+                    s.clear_tray_icon_cache();
+                    s.rebuild_tray_rows();
+                    s.render();
                 });
             }
             LRESULT(0)
+        }
+        WM_SIZE => {
+            let minimized = wparam.0 as u32 == SIZE_MINIMIZED;
+            with_state(|s| {
+                if minimized {
+                    s.free_surfaces();
+                } else if s.frame_pm.is_none() {
+                    s.render();
+                }
+            });
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SETCURSOR => {
             if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
@@ -5945,13 +5415,7 @@ unsafe extern "system" fn launcher_wndproc(
                 HoverChanged,
             }
 
-            let action = LAUNCHER.with(|l| {
-                let Ok(mut guard) = l.try_borrow_mut() else {
-                    return MoveAction::None;
-                };
-                let Some(s) = guard.as_mut() else {
-                    return MoveAction::None;
-                };
+            let action = with_state(|s| {
                 s.last_mouse = Some((mx, my));
 
                 if !s.tracking_leave {
@@ -5978,7 +5442,6 @@ unsafe extern "system" fn launcher_wndproc(
                 if let Some(mut drag) = s.dragging_slider {
                     let w = (drag.x1 - drag.x0).max(1.0);
                     let raw_t = ((mx - drag.x0) / w).clamp(0.0, 1.0);
-                    drag.raw_t = raw_t;
                     s.sliders.set_immediate(drag.kind, raw_t);
                     if s.apply_slider_t(drag.kind, raw_t) {
                         drag.dirty = true;
@@ -5995,18 +5458,14 @@ unsafe extern "system" fn launcher_wndproc(
                     return MoveAction::None;
                 }
 
-                let new_hov = s
-                    .hits
-                    .iter()
-                    .rev()
-                    .find(|h| h.contains(mx, my))
-                    .map(|h| h.id);
+                let new_hov = s.hit_at(mx, my).map(|h| h.id);
                 if new_hov != s.hovered_id {
                     s.hovered_id = new_hov;
                     return MoveAction::HoverChanged;
                 }
                 MoveAction::None
-            });
+            })
+            .unwrap_or(MoveAction::None);
 
             match action {
                 MoveAction::DragWindow(pt) => {
@@ -6021,29 +5480,19 @@ unsafe extern "system" fn launcher_wndproc(
                     );
                 }
                 MoveAction::HoverChanged => {
-                    LAUNCHER.with(|l| {
-                        if let Ok(mut guard) = l.try_borrow_mut() {
-                            if let Some(s) = guard.as_mut() {
-                                s.render();
-                            }
-                        }
-                    });
+                    with_state(|s| s.render());
                 }
                 MoveAction::None => {}
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            LAUNCHER.with(|l| {
-                if let Ok(mut guard) = l.try_borrow_mut() {
-                    if let Some(s) = guard.as_mut() {
-                        s.tracking_leave = false;
-                        s.last_mouse = None;
-                        let had_hov = s.hovered_id.take().is_some();
-                        if had_hov && s.pressed_id.is_none() {
-                            s.render();
-                        }
-                    }
+            with_state(|s| {
+                s.tracking_leave = false;
+                s.last_mouse = None;
+                let had_hov = s.hovered_id.take().is_some();
+                if had_hov && s.pressed_id.is_none() {
+                    s.render();
                 }
             });
             LRESULT(0)
@@ -6060,18 +5509,11 @@ unsafe extern "system" fn launcher_wndproc(
                 StartWindowDrag,
             }
 
-            let outcome = LAUNCHER.with(|l| {
-                let Ok(mut guard) = l.try_borrow_mut() else {
-                    return ClickOutcome::None;
-                };
-                let Some(s) = guard.as_mut() else {
-                    return ClickOutcome::None;
-                };
+            let outcome = with_state(|s| {
                 s.last_mouse = Some((mx, my));
-                if let Some(hit) = s.hits.iter().rev().find(|h| h.contains(mx, my)) {
-                    let act = hit.action;
-                    s.hovered_id = Some(hit.id);
-                    s.pressed_id = Some(hit.id);
+                if let Some((id, act)) = s.hit_at(mx, my).map(|h| (h.id, h.action)) {
+                    s.hovered_id = Some(id);
+                    s.pressed_id = Some(id);
                     match act {
                         Action::SetSlider(_, _, _) => {
                             s.pressed_action = None;
@@ -6124,7 +5566,8 @@ unsafe extern "system" fn launcher_wndproc(
                     return ClickOutcome::StartWindowDrag;
                 }
                 ClickOutcome::None
-            });
+            })
+            .unwrap_or(ClickOutcome::None);
 
             match outcome {
                 ClickOutcome::StartWindowDrag => {
@@ -6132,33 +5575,11 @@ unsafe extern "system" fn launcher_wndproc(
                 }
                 ClickOutcome::StartSlider(act) => {
                     let _ = SetCapture(hwnd);
-                    LAUNCHER.with(|l| {
-                        if let Ok(mut guard) = l.try_borrow_mut() {
-                            if let Some(s) = guard.as_mut() {
-                                s.handle_action(act, mx);
-                            }
-                        }
-                    });
+                    with_state(|s| s.handle_action(act, mx));
                 }
-                ClickOutcome::StartScrollbar => {
+                ClickOutcome::StartScrollbar | ClickOutcome::PressButton => {
                     let _ = SetCapture(hwnd);
-                    LAUNCHER.with(|l| {
-                        if let Ok(mut guard) = l.try_borrow_mut() {
-                            if let Some(s) = guard.as_mut() {
-                                s.render();
-                            }
-                        }
-                    });
-                }
-                ClickOutcome::PressButton => {
-                    let _ = SetCapture(hwnd);
-                    LAUNCHER.with(|l| {
-                        if let Ok(mut guard) = l.try_borrow_mut() {
-                            if let Some(s) = guard.as_mut() {
-                                s.render();
-                            }
-                        }
-                    });
+                    with_state(|s| s.render());
                 }
                 ClickOutcome::None => {}
             }
@@ -6171,40 +5592,31 @@ unsafe extern "system" fn launcher_wndproc(
             let mut fire_action: Option<Action> = None;
             let mut need_render = false;
 
-            LAUNCHER.with(|l| {
-                if let Ok(mut guard) = l.try_borrow_mut() {
-                    if let Some(s) = guard.as_mut() {
-                        s.last_mouse = Some((mx, my));
-                        if s.dragging_window {
-                            s.dragging_window = false;
-                            release_cap = true;
-                        }
-                        if s.dragging_slider.is_some() {
-                            release_cap = true;
-                            s.finish_slider_drag();
-                            need_render = true;
-                        }
-                        if s.dragging_scrollbar.take().is_some() {
-                            release_cap = true;
-                            need_render = true;
-                        }
-                        let pid = s.pressed_id.take();
-                        let pact = s.pressed_action.take();
-                        if pid.is_some() {
-                            release_cap = true;
-                            need_render = true;
-                        }
-                        if let (Some(id), Some(act)) = (pid, pact) {
-                            let still_inside = s
-                                .hits
-                                .iter()
-                                .rev()
-                                .find(|h| h.contains(mx, my))
-                                .is_some_and(|h| h.id == id);
-                            if still_inside {
-                                fire_action = Some(act);
-                            }
-                        }
+            with_state(|s| {
+                s.last_mouse = Some((mx, my));
+                if s.dragging_window {
+                    s.dragging_window = false;
+                    release_cap = true;
+                }
+                if s.dragging_slider.is_some() {
+                    release_cap = true;
+                    s.finish_slider_drag();
+                    need_render = true;
+                }
+                if s.dragging_scrollbar.take().is_some() {
+                    release_cap = true;
+                    need_render = true;
+                }
+                let pid = s.pressed_id.take();
+                let pact = s.pressed_action.take();
+                if pid.is_some() {
+                    release_cap = true;
+                    need_render = true;
+                }
+                if let (Some(id), Some(act)) = (pid, pact) {
+                    let still_inside = s.hit_at(mx, my).is_some_and(|h| h.id == id);
+                    if still_inside {
+                        fire_action = Some(act);
                     }
                 }
             });
@@ -6212,64 +5624,44 @@ unsafe extern "system" fn launcher_wndproc(
                 let _ = ReleaseCapture();
             }
             if let Some(act) = fire_action {
-                LAUNCHER.with(|l| {
-                    if let Ok(mut guard) = l.try_borrow_mut() {
-                        if let Some(s) = guard.as_mut() {
-                            s.handle_action(act, mx);
-                        }
-                    }
-                });
+                with_state(|s| s.handle_action(act, mx));
             } else if need_render {
-                LAUNCHER.with(|l| {
-                    if let Ok(mut guard) = l.try_borrow_mut() {
-                        if let Some(s) = guard.as_mut() {
-                            s.render();
-                        }
-                    }
-                });
+                with_state(|s| s.render());
             }
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            LAUNCHER.with(|l| {
-                if let Ok(mut guard) = l.try_borrow_mut() {
-                    if let Some(s) = guard.as_mut() {
-                        let mut changed = false;
-                        if s.dragging_window {
-                            s.dragging_window = false;
-                            changed = true;
-                        }
-                        if s.finish_slider_drag() {
-                            changed = true;
-                        }
-                        if s.dragging_scrollbar.take().is_some() {
-                            changed = true;
-                        }
-                        if s.pressed_id.take().is_some() {
-                            changed = true;
-                        }
-                        s.pressed_action = None;
-                        if changed {
-                            s.render();
-                        }
-                    }
+            with_state(|s| {
+                let mut changed = false;
+                if s.dragging_window {
+                    s.dragging_window = false;
+                    changed = true;
+                }
+                if s.finish_slider_drag() {
+                    changed = true;
+                }
+                if s.dragging_scrollbar.take().is_some() {
+                    changed = true;
+                }
+                if s.pressed_id.take().is_some() {
+                    changed = true;
+                }
+                s.pressed_action = None;
+                if changed {
+                    s.render();
                 }
             });
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as f32;
-            LAUNCHER.with(|l| {
-                if let Ok(mut guard) = l.try_borrow_mut() {
-                    if let Some(s) = guard.as_mut() {
-                        if s.max_scroll > 0.0 {
-                            let step = -delta / 120.0 * 44.0 * s.scale;
-                            let next = (s.target_scroll_y + step).clamp(0.0, s.max_scroll);
-                            if (next - s.target_scroll_y).abs() > 0.25 {
-                                s.target_scroll_y = next;
-                                s.request_anim();
-                            }
-                        }
+            with_state(|s| {
+                if s.max_scroll > 0.0 {
+                    let step = -delta / 120.0 * 44.0 * s.scale;
+                    let next = (s.target_scroll_y + step).clamp(0.0, s.max_scroll);
+                    if (next - s.target_scroll_y).abs() > 0.25 {
+                        s.target_scroll_y = next;
+                        s.request_anim();
                     }
                 }
             });
@@ -6290,14 +5682,10 @@ unsafe extern "system" fn launcher_wndproc(
                 }
                 let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
                 if s == "ImmersiveColorSet" {
-                    LAUNCHER.with(|l| {
-                        if let Ok(mut guard) = l.try_borrow_mut() {
-                            if let Some(st) = guard.as_mut() {
-                                theme::apply_win32_menu_theme(&st.cfg.theme);
-                                st.render();
-                                crate::about::on_theme_changed(&st.cfg);
-                            }
-                        }
+                    with_state(|st| {
+                        theme::apply_win32_menu_theme(&st.cfg.theme);
+                        st.render();
+                        crate::about::on_theme_changed(&st.cfg);
                     });
                 }
             }
@@ -6312,19 +5700,12 @@ unsafe extern "system" fn launcher_wndproc(
             LRESULT(0)
         }
         WM_APP_CHECK_UPDATE => {
-            LAUNCHER.with(|l| {
-                if let Ok(mut guard) = l.try_borrow_mut() {
-                    if let Some(st) = guard.as_mut() {
-                        st.tab = Tab::System;
-                        st.scroll_y = 0.0;
-                        st.target_scroll_y = 0.0;
-                        st.confirm_reset_until = None;
-                        st.manual_update_dialog = true;
-                        updater::check_now(true, false, true, Some(hwnd.0 as isize));
-                        st.update_status = updater::current_status();
-                        st.render();
-                    }
-                }
+            with_state(|st| {
+                st.open_tab(Tab::System);
+                st.manual_update_dialog = true;
+                updater::check_now(true, false, true, Some(hwnd.0 as isize));
+                st.update_status = updater::current_status();
+                st.render();
             });
             LRESULT(0)
         }
@@ -6353,6 +5734,50 @@ mod tests {
         assert_eq!(pm.pixel(30, 20).unwrap().alpha(), 255);
         // A blur wider than the shape must not run off the end.
         frost(&mut pm, &rounded_rect(0.0, 0.0, 3.0, 3.0, 0.0).unwrap(), 9);
+    }
+
+    #[test]
+    fn blur_down_matches_a_plain_average() {
+        let (w, h) = (5usize, 23usize);
+        let src: Vec<u8> = (0..w * h * 4).map(|i| (i * i * 31 % 256) as u8).collect();
+        for radius in [1, 9, 21, 40] {
+            let mut out = vec![0u8; src.len()];
+            blur_down(&src, &mut out, w * 4, radius);
+            for (i, v) in out.iter().enumerate() {
+                let (y, x) = ((i / (w * 4)) as i32, i % (w * 4));
+                let r = radius as i32;
+                let sum: usize = (y - r..=y + r).map(|y| src[y.clamp(0, h as i32 - 1) as usize * w * 4 + x] as usize).sum();
+                let n = radius * 2 + 1;
+                assert_eq!(*v as usize, (sum + n / 2) / n);
+            }
+        }
+    }
+
+    #[test]
+    fn blit_matches_draw_pixmap() {
+        // Every alpha over every strength of backdrop.
+        let mut src = Pixmap::new(259, 259).unwrap();
+        for (i, px) in src.data_mut().chunks_exact_mut(4).enumerate() {
+            let a = (i % 256) as u8;
+            px.copy_from_slice(&[a, a / 2, a / 3, a]);
+        }
+        let mut back = Pixmap::new(261, 257).unwrap();
+        for (i, px) in back.data_mut().chunks_exact_mut(4).enumerate() {
+            let v = (i / 261) as u8;
+            px.copy_from_slice(&[v, v / 2, v / 5, v]);
+        }
+        for (x, y) in [(0, 0), (9, 3), (400, 0)] {
+            let (mut ours, mut theirs) = (back.clone(), back.clone());
+            blit(&mut ours, &src, x, y);
+            theirs.draw_pixmap(x, y, src.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), None);
+            assert!(ours.data() == theirs.data());
+        }
+        // Cut off at the top left
+        let cut = src.clone_rect(tiny_skia::IntRect::from_xywh(7, 4, 252, 255).unwrap()).unwrap();
+        let (mut ours, mut theirs) = (back.clone(), back);
+        blit(&mut ours, &src, -7, -4);
+        blit(&mut theirs, &cut, 0, 0);
+        assert!(ours.data() == theirs.data());
     }
 
     #[test]

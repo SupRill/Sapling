@@ -27,6 +27,7 @@ const LBS_NOTIFY: u32 = 0x0001;
 const BS_PUSHBUTTON: u32 = 0x0000;
 const BN_CLICKED: u32 = 0;
 
+#[derive(PartialEq)]
 struct ForceQuitEntry {
     name: String,
     pids: Vec<u32>,
@@ -219,6 +220,10 @@ fn refresh() {
     FORCE_QUIT.with(|fq| {
         if let Ok(mut guard) = fq.try_borrow_mut() {
             if let Some(s) = guard.as_mut() {
+                // Refilling the list would also drop the selection.
+                if s.entries == entries {
+                    return;
+                }
                 unsafe {
                     let _ = SendMessageW(s.listbox, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
                     for entry in &entries {

@@ -126,7 +126,7 @@ pub fn init(core_hwnd: HWND) {
     CORE_HWND.store(core_hwnd.0 as isize, Ordering::Release);
 }
 
-pub fn request_for_track(title: &str, artist: &str, _duration_secs: f64) {
+pub fn request_for_track(title: &str, artist: &str) {
     let title_t = title.trim();
     let artist_t = artist.trim();
     if title_t.is_empty() {
@@ -148,7 +148,7 @@ pub fn request_for_track(title: &str, artist: &str, _duration_secs: f64) {
     }
 
     let req_key = normalize_key(title_t, artist_t);
-    let spawn_gen = match state_lock().lock() {
+    let req_gen = match state_lock().lock() {
         Ok(mut st) => {
             if st.current.key == req_key && st.current.status != LyricsStatus::Idle {
                 return;
@@ -168,13 +168,9 @@ pub fn request_for_track(title: &str, artist: &str, _duration_secs: f64) {
                 synced: false,
                 lines: Vec::new(),
             };
-            Some(gen)
+            gen
         }
-        Err(_) => None,
-    };
-
-    let Some(req_gen) = spawn_gen else {
-        return;
+        Err(_) => return,
     };
 
     let title_owned = title_t.to_string();
@@ -219,6 +215,12 @@ pub fn snapshot() -> LyricsSnapshot {
         .unwrap_or_else(|_| LyricsSnapshot::idle(String::new()))
 }
 
+/// `active_line_index` for the current track, without copying its lines.
+pub fn active_line_now(position_secs: f64) -> Option<usize> {
+    let st = state_lock().lock().ok()?;
+    active_line_index(&st.current, position_secs)
+}
+
 pub fn active_line_index(snap: &LyricsSnapshot, position_secs: f64) -> Option<usize> {
     if !snap.synced || snap.lines.is_empty() || !position_secs.is_finite() {
         return None;
@@ -227,7 +229,7 @@ pub fn active_line_index(snap: &LyricsSnapshot, position_secs: f64) -> Option<us
         .iter()
         .enumerate()
         .filter_map(|(i, line)| line.time_secs.filter(|&t| t <= position_secs).map(|_| i))
-        .last()
+        .next_back()
 }
 
 pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
@@ -313,6 +315,10 @@ struct LrcLibResponse {
 }
 
 fn fetch_lyrics(key: &str, title: &str, artist: &str) -> LyricsSnapshot {
+    let empty = |status| LyricsSnapshot {
+        status,
+        ..LyricsSnapshot::idle(key.to_string())
+    };
     let path = format!(
         "/api/get?track_name={}&artist_name={}",
         urlencoding::encode(title),
@@ -320,31 +326,12 @@ fn fetch_lyrics(key: &str, title: &str, artist: &str) -> LyricsSnapshot {
     );
     let body = match http_get_lrclib(&path) {
         HttpResult::Ok(bytes) => bytes,
-        HttpResult::NotFound => {
-            return LyricsSnapshot {
-                key: key.to_string(),
-                status: LyricsStatus::NotFound,
-                synced: false,
-                lines: Vec::new(),
-            };
-        }
-        HttpResult::Error => {
-            return LyricsSnapshot {
-                key: key.to_string(),
-                status: LyricsStatus::Error,
-                synced: false,
-                lines: Vec::new(),
-            };
-        }
+        HttpResult::NotFound => return empty(LyricsStatus::NotFound),
+        HttpResult::Error => return empty(LyricsStatus::Error),
     };
 
     let Ok(resp) = serde_json::from_slice::<LrcLibResponse>(&body) else {
-        return LyricsSnapshot {
-            key: key.to_string(),
-            status: LyricsStatus::Error,
-            synced: false,
-            lines: Vec::new(),
-        };
+        return empty(LyricsStatus::Error);
     };
 
     if let Some(ref synced) = resp.synced_lyrics {
@@ -379,12 +366,7 @@ fn fetch_lyrics(key: &str, title: &str, artist: &str) -> LyricsSnapshot {
         }
     }
 
-    LyricsSnapshot {
-        key: key.to_string(),
-        status: LyricsStatus::NotFound,
-        synced: false,
-        lines: Vec::new(),
-    }
+    empty(LyricsStatus::NotFound)
 }
 
 enum HttpResult {

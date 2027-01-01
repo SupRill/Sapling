@@ -1,7 +1,7 @@
 use crate::activate;
 use crate::browser_profiles::{self, DockProfileResolution};
 use crate::config::Config;
-use crate::gfx::icons;
+use crate::dock;
 use crate::gfx::layered::{primary_monitor_info, LayeredWindow};
 use crate::gfx::shapes::{fill_path, rounded_rect, stroke_path};
 use crate::gfx::text::{draw_text, fit_ellipsis, measure, FontKind};
@@ -47,21 +47,9 @@ fn build_entries(raw: Vec<(AppGroup, Option<DockProfileResolution>)>) -> Vec<Swi
                 continue;
             }
         }
-        let show_prof = profile.as_ref().is_some_and(|p| p.show_profile_identity);
-        let key = if show_prof {
-            profile
-                .as_ref()
-                .unwrap()
-                .spec
-                .encode()
-                .to_ascii_lowercase()
-        } else {
-            app.key.clone()
-        };
-        let label = if show_prof {
-            profile.as_ref().unwrap().tooltip_label.clone()
-        } else {
-            app.name.clone()
+        let (key, label) = match profile.as_ref().filter(|p| p.show_profile_identity) {
+            Some(p) => (p.spec.encode().to_ascii_lowercase(), p.tooltip_label.clone()),
+            None => (app.key.clone(), app.name.clone()),
         };
         out.push(SwitcherEntry {
             app,
@@ -114,17 +102,19 @@ struct SwitcherState {
     /// First icon in view when there are more apps than fit.
     first: usize,
     row: IconRow,
+    /// The icon row on its own, with the first app in it. Reset when `apps` changes.
+    strip: Option<(usize, Pixmap)>,
     /// Cursor position when the panel opened, so an app is not picked until the mouse moves.
     cursor_at_show: POINT,
-    scale: f32,
-    mon_left: i32,
-    mon_top: i32,
-    mon_w: i32,
-    mon_h: i32,
 }
 
 thread_local! {
     static SWITCHER: RefCell<Option<SwitcherState>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the switcher; `None` if it is missing or already borrowed.
+fn with_state<R>(f: impl FnOnce(&mut SwitcherState) -> R) -> Option<R> {
+    SWITCHER.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
 pub fn init(cfg: &Config) -> Result<(), String> {
@@ -134,7 +124,6 @@ pub fn init(cfg: &Config) -> Result<(), String> {
         false,
         Some(switcher_wndproc),
     )?;
-    let (mon_left, mon_top, mon_w, mon_h, scale) = primary_monitor_info();
     let palette = theme::current_palette(&cfg.theme);
     SWITCHER.with(|s| {
         *s.borrow_mut() = Some(SwitcherState {
@@ -147,12 +136,8 @@ pub fn init(cfg: &Config) -> Result<(), String> {
             selected: 0,
             first: 0,
             row: IconRow::default(),
+            strip: None,
             cursor_at_show: POINT::default(),
-            scale,
-            mon_left,
-            mon_top,
-            mon_w,
-            mon_h,
         });
     });
     Ok(())
@@ -179,13 +164,10 @@ pub fn prev() {
 }
 
 fn step(delta: isize) {
-    let timer_hwnd = SWITCHER.with(|s| {
-        let Ok(mut guard) = s.try_borrow_mut() else {
-            return None;
-        };
-        let st = guard.as_mut()?;
+    let timer_hwnd = with_state(|st| {
         if !st.active {
             st.apps = snapshot_entries();
+            st.strip = None;
             if st.apps.is_empty() {
                 hooks::clear_switcher_active();
                 return None;
@@ -213,7 +195,8 @@ fn step(delta: isize) {
             }
         }
         Some((st.win.hwnd, false))
-    });
+    })
+    .flatten();
 
     if let Some((hwnd, first_press)) = timer_hwnd {
         if first_press {
@@ -228,11 +211,7 @@ fn step(delta: isize) {
 }
 
 pub fn commit() {
-    let target = SWITCHER.with(|s| {
-        let Ok(mut guard) = s.try_borrow_mut() else {
-            return None;
-        };
-        let st = guard.as_mut()?;
+    let target = with_state(|st| {
         if !st.active {
             return None;
         }
@@ -244,9 +223,11 @@ pub fn commit() {
             .get(st.selected)
             .and_then(|e| e.app.windows.first().copied());
         st.apps.clear();
+        st.strip = None;
         st.win.release_surface();
         Some((st.win.hwnd, was_visible, top_win))
-    });
+    })
+    .flatten();
 
     hooks::clear_switcher_active();
 
@@ -270,16 +251,13 @@ pub fn commit() {
 }
 
 pub fn cancel() {
-    let hwnd = SWITCHER.with(|s| {
-        let Ok(mut guard) = s.try_borrow_mut() else {
-            return None;
-        };
-        let st = guard.as_mut()?;
+    let hwnd = with_state(|st| {
         st.active = false;
         st.visible = false;
         st.apps.clear();
+        st.strip = None;
         st.win.release_surface();
-        Some(st.win.hwnd)
+        st.win.hwnd
     });
     hooks::clear_switcher_active();
 
@@ -345,25 +323,14 @@ fn select_at(client_x: f32) -> bool {
 }
 
 pub fn quit_selected() {
-    let windows_to_close = SWITCHER.with(|s| {
-        let Ok(mut guard) = s.try_borrow_mut() else {
-            return Vec::new();
-        };
-        let Some(st) = guard.as_mut() else {
-            return Vec::new();
-        };
+    let windows_to_close = with_state(|st| {
         if !st.active || st.apps.is_empty() {
             return Vec::new();
         }
         let entry = st.apps.remove(st.selected);
+        st.strip = None;
         if st.apps.is_empty() {
-            st.active = false;
-            st.visible = false;
-            st.win.release_surface();
-            unsafe {
-                let _ = ShowWindow(st.win.hwnd, SW_HIDE);
-            }
-            hooks::clear_switcher_active();
+            st.close_empty();
         } else {
             if st.selected >= st.apps.len() {
                 st.selected = st.apps.len() - 1;
@@ -373,7 +340,8 @@ pub fn quit_selected() {
             }
         }
         entry.app.windows
-    });
+    })
+    .unwrap_or_default();
 
     for w in windows_to_close {
         unsafe {
@@ -383,43 +351,34 @@ pub fn quit_selected() {
 }
 
 pub fn on_theme_changed(cfg: &Config) {
-    SWITCHER.with(|s| {
-        if let Ok(mut guard) = s.try_borrow_mut() {
-            if let Some(st) = guard.as_mut() {
-                st.cfg = cfg.clone();
-                st.palette = theme::current_palette(&cfg.theme);
-                if st.visible {
-                    st.render_and_present();
-                }
-            }
+    with_state(|st| {
+        st.cfg = cfg.clone();
+        st.palette = theme::current_palette(&cfg.theme);
+        st.strip = None;
+        if st.visible {
+            st.render_and_present();
         }
     });
 }
 
 pub fn on_windows_changed() {
-    SWITCHER.with(|s| {
-        if let Ok(mut guard) = s.try_borrow_mut() {
-            if let Some(st) = guard.as_mut() {
-                if st.active && st.visible {
-                    let selected_key = st.apps.get(st.selected).map(|a| a.key.clone());
-                    let new_apps = snapshot_entries();
-                    if new_apps.is_empty() {
-                        st.active = false;
-                        st.visible = false;
-                        unsafe {
-                            let _ = ShowWindow(st.win.hwnd, SW_HIDE);
-                        }
-                        hooks::clear_switcher_active();
-                        return;
-                    }
-                    st.selected = selected_key
-                        .and_then(|k| new_apps.iter().position(|a| a.key == k))
-                        .unwrap_or(0)
-                        .min(new_apps.len() - 1);
-                    st.apps = new_apps;
-                    st.render_and_present();
-                }
+    with_state(|st| {
+        if st.active && st.visible {
+            let selected_key = st.apps.get(st.selected).map(|a| a.key.clone());
+            let new_apps = snapshot_entries();
+            if new_apps.is_empty() {
+                st.apps.clear();
+                st.strip = None;
+                st.close_empty();
+                return;
             }
+            st.selected = selected_key
+                .and_then(|k| new_apps.iter().position(|a| a.key == k))
+                .unwrap_or(0)
+                .min(new_apps.len() - 1);
+            st.apps = new_apps;
+            st.strip = None;
+            st.render_and_present();
         }
     });
 }
@@ -444,11 +403,7 @@ pub fn same_app_next() {
 
 /// Shows the switcher panel immediately in `--demo switcher` without activating any window.
 pub fn show_demo() {
-    let hwnd = SWITCHER.with(|s| {
-        let Ok(mut guard) = s.try_borrow_mut() else {
-            return None;
-        };
-        let st = guard.as_mut()?;
+    let hwnd = with_state(|st| {
         st.apps = snapshot_entries();
         if st.apps.is_empty() {
             return None;
@@ -458,7 +413,8 @@ pub fn show_demo() {
         st.selected = if st.apps.len() > 1 { 1 } else { 0 };
         st.render_and_present();
         Some(st.win.hwnd)
-    });
+    })
+    .flatten();
     if let Some(h) = hwnd {
         unsafe {
             let _ = ShowWindow(h, SW_SHOWNA);
@@ -468,16 +424,60 @@ pub fn show_demo() {
 }
 
 impl SwitcherState {
+    /// Closes the panel after the last app went away.
+    fn close_empty(&mut self) {
+        self.active = false;
+        self.visible = false;
+        self.win.release_surface();
+        unsafe {
+            let _ = KillTimer(self.win.hwnd, TIMER_SHOW_PANEL);
+            let _ = KillTimer(self.win.hwnd, TIMER_SAFETY);
+            let _ = ShowWindow(self.win.hwnd, SW_HIDE);
+        }
+        hooks::clear_switcher_active();
+    }
+
+    /// The icons from app `start` on, drawn from `(x, y)` with `y` below 1.
+    fn draw_icons(&self, start: usize, w: u32, icon_sz: f32, mut x: f32, y: f32) -> Option<Pixmap> {
+        let mut pm = Pixmap::new(w, icon_sz.ceil() as u32 + 1)?;
+        for entry in self.apps[start..].iter().take(self.row.count) {
+            let icon_path = match (&entry.profile, &entry.app.aumid) {
+                (Some(prof), _) => prof.spec.exe.clone(),
+                (None, Some(a)) => format!(r"shell:AppsFolder\{a}"),
+                (None, None) => entry.app.exe.clone(),
+            };
+            let icon_pm = dock::app_icon(
+                &self.cfg,
+                &icon_path,
+                &entry.label,
+                entry.profile.as_ref(),
+                &entry.app.exe,
+            );
+            let sx = icon_sz / icon_pm.width() as f32;
+            let sy = icon_sz / icon_pm.height() as f32;
+            let paint = PixmapPaint {
+                opacity: 1.0,
+                blend_mode: tiny_skia::BlendMode::SourceOver,
+                quality: FilterQuality::Bicubic,
+            };
+            pm.draw_pixmap(
+                0,
+                0,
+                (*icon_pm).as_ref(),
+                &paint,
+                Transform::from_scale(sx, sy).post_translate(x, y),
+                None,
+            );
+            x += self.row.pitch;
+        }
+        Some(pm)
+    }
+
     fn render_and_present(&mut self) {
         if self.apps.is_empty() {
             return;
         }
         let (ml, mt, mw, mh, scale) = primary_monitor_info();
-        self.mon_left = ml;
-        self.mon_top = mt;
-        self.mon_w = mw;
-        self.mon_h = mh;
-        self.scale = scale;
 
         let max_show = self.apps.len().min(10);
         let pad_x = 22.0 * scale;
@@ -542,7 +542,6 @@ impl SwitcherState {
         let mut x = pad_x;
         let y = pad_top;
         for idx in start..end {
-            let entry = &self.apps[idx];
             if idx == self.selected {
                 let hl_pad = 7.0 * scale;
                 if let Some(hl) = rounded_rect(
@@ -556,45 +555,15 @@ impl SwitcherState {
                     stroke_path(&mut pm, &hl, hl_border, 1.0 * scale);
                 }
             }
-
-            let icon_pm = if let Some(prof) =
-                entry.profile.as_ref().filter(|p| p.show_profile_identity)
-            {
-                browser_profiles::get_badged_icon_rc(
-                    &prof.spec.exe,
-                    &prof.browser_name,
-                    self.cfg.dock.custom_icon_for(&prof.spec.exe),
-                    &prof.badge,
-                )
-            } else {
-                let icon_path = if let Some(prof) = &entry.profile {
-                    prof.spec.exe.clone()
-                } else {
-                    entry
-                        .app
-                        .aumid
-                        .as_ref()
-                        .map(|a| format!(r"shell:AppsFolder\{a}"))
-                        .unwrap_or_else(|| entry.app.exe.clone())
-                };
-                icons::get_icon_with_fallback_rc(&icon_path, &entry.app.exe, &entry.label)
-            };
-            let sx = icon_sz / icon_pm.width() as f32;
-            let sy = icon_sz / icon_pm.height() as f32;
-            let paint = PixmapPaint {
-                opacity: 1.0,
-                blend_mode: tiny_skia::BlendMode::SourceOver,
-                quality: FilterQuality::Bicubic,
-            };
-            pm.draw_pixmap(
-                0,
-                0,
-                (*icon_pm).as_ref(),
-                &paint,
-                Transform::from_scale(sx, sy).post_translate(x, y),
-                None,
-            );
             x += icon_sz + gap;
+        }
+        if self.strip.as_ref().is_none_or(|(first, s)| *first != start || s.width() != pm.width()) {
+            let strip = self.draw_icons(start, pm.width(), icon_sz, pad_x, y.fract());
+            self.strip = strip.map(|pm| (start, pm));
+        }
+        if let Some((_, strip)) = &self.strip {
+            let paint = PixmapPaint::default();
+            pm.draw_pixmap(0, y as i32, strip.as_ref(), &paint, Transform::identity(), None);
         }
 
         if let Some(sel) = self.apps.get(self.selected) {
@@ -627,13 +596,7 @@ unsafe extern "system" fn switcher_wndproc(
             match wparam.0 {
                 TIMER_SHOW_PANEL => {
                     let _ = KillTimer(hwnd, TIMER_SHOW_PANEL);
-                    let show = SWITCHER.with(|s| {
-                        let Ok(mut guard) = s.try_borrow_mut() else {
-                            return false;
-                        };
-                        let Some(st) = guard.as_mut() else {
-                            return false;
-                        };
+                    let show = with_state(|st| {
                         if !st.active || st.apps.is_empty() {
                             return false;
                         }
@@ -641,7 +604,8 @@ unsafe extern "system" fn switcher_wndproc(
                         let _ = GetCursorPos(&mut st.cursor_at_show);
                         st.render_and_present();
                         true
-                    });
+                    })
+                    .unwrap_or(false);
                     if show {
                         let _ = ShowWindow(hwnd, SW_SHOWNA);
                     }

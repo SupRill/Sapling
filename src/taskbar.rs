@@ -1,5 +1,7 @@
 use crate::runtime::{self, RuntimeState};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::thread::{self, JoinHandle};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::System::SystemInformation::GetTickCount64;
@@ -18,6 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 static RESTORE_NEEDED: AtomicBool = AtomicBool::new(false);
 static HIDE_ENABLED: AtomicBool = AtomicBool::new(false);
+/// The thread still putting the taskbar away. Every restore waits for it, so the restore always lands last.
+static HIDING: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static PREV_TASKBAR_STATE: AtomicU32 = AtomicU32::new(0);
 static LAST_REHIDE_LOG_MS: AtomicU64 = AtomicU64::new(0);
 static APPBAR_HWNDS: [AtomicIsize; 4] = [
@@ -31,7 +35,7 @@ pub fn is_hide_enabled() -> bool {
     HIDE_ENABLED.load(Ordering::Acquire)
 }
 
-fn process_image_path_lower(hwnd: HWND) -> Option<String> {
+pub(crate) fn process_image_path(hwnd: HWND) -> Option<String> {
     unsafe {
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -49,11 +53,15 @@ fn process_image_path_lower(hwnd: HWND) -> Option<String> {
         );
         let _ = windows::Win32::Foundation::CloseHandle(h);
         if ok.is_ok() && size > 0 {
-            Some(String::from_utf16_lossy(&buf[..size as usize]).to_ascii_lowercase())
+            Some(String::from_utf16_lossy(&buf[..size as usize]))
         } else {
             None
         }
     }
+}
+
+fn process_image_path_lower(hwnd: HWND) -> Option<String> {
+    process_image_path(hwnd).map(|path| path.to_ascii_lowercase())
 }
 
 fn is_explorer_window(hwnd: HWND) -> bool {
@@ -61,10 +69,6 @@ fn is_explorer_window(hwnd: HWND) -> bool {
 }
 
 pub fn find_explorer_taskbar() -> Option<HWND> {
-    find_primary_taskbar()
-}
-
-fn find_primary_taskbar() -> Option<HWND> {
     unsafe {
         let mut after = HWND::default();
         loop {
@@ -83,6 +87,15 @@ fn find_primary_taskbar() -> Option<HWND> {
 }
 
 fn collect_all_taskbars() -> Vec<HWND> {
+    collect_taskbars(false)
+}
+
+/// Whether Windows has put a taskbar back on screen.
+pub fn is_taskbar_visible() -> bool {
+    !collect_taskbars(true).is_empty()
+}
+
+fn collect_taskbars(visible_only: bool) -> Vec<HWND> {
     let mut list = Vec::new();
     unsafe {
         for cls in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
@@ -90,7 +103,7 @@ fn collect_all_taskbars() -> Vec<HWND> {
             loop {
                 match FindWindowExW(None, after, cls, None) {
                     Ok(h) if !h.is_invalid() => {
-                        if is_explorer_window(h) {
+                        if (!visible_only || IsWindowVisible(h).as_bool()) && is_explorer_window(h) {
                             list.push(h);
                         }
                         after = h;
@@ -152,12 +165,18 @@ pub fn unrecord_appbar_hwnd(hwnd: HWND) {
     }
 }
 
-pub fn register_appbar(hwnd: HWND, callback_msg: u32) {
-    let mut abd = APPBARDATA {
+fn appbar_data(hwnd: HWND) -> APPBARDATA {
+    APPBARDATA {
         cbSize: std::mem::size_of::<APPBARDATA>() as u32,
         hWnd: hwnd,
-        uCallbackMessage: callback_msg,
         ..Default::default()
+    }
+}
+
+pub fn register_appbar(hwnd: HWND, callback_msg: u32) {
+    let mut abd = APPBARDATA {
+        uCallbackMessage: callback_msg,
+        ..appbar_data(hwnd)
     };
     unsafe {
         SHAppBarMessage(ABM_NEW, &mut abd);
@@ -166,24 +185,17 @@ pub fn register_appbar(hwnd: HWND, callback_msg: u32) {
 }
 
 pub fn unregister_appbar(hwnd: HWND) {
-    let mut abd = APPBARDATA {
-        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-        hWnd: hwnd,
-        ..Default::default()
-    };
     unsafe {
-        SHAppBarMessage(ABM_REMOVE, &mut abd);
+        SHAppBarMessage(ABM_REMOVE, &mut appbar_data(hwnd));
     }
     unrecord_appbar_hwnd(hwnd);
 }
 
 pub fn position_appbar(hwnd: HWND, edge: u32, rect: RECT) -> RECT {
     let mut abd = APPBARDATA {
-        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-        hWnd: hwnd,
         uEdge: edge,
         rc: rect,
-        ..Default::default()
+        ..appbar_data(hwnd)
     };
     unsafe {
         SHAppBarMessage(ABM_QUERYPOS, &mut abd);
@@ -202,42 +214,63 @@ pub fn position_appbar(hwnd: HWND, edge: u32, rect: RECT) -> RECT {
     abd.rc
 }
 
+unsafe fn save_prev_taskbar_state(primary: HWND) {
+    let prev = SHAppBarMessage(ABM_GETSTATE, &mut appbar_data(primary)) as u32;
+    PREV_TASKBAR_STATE.store(prev, Ordering::Release);
+}
+
+unsafe fn set_taskbar_state(primary: HWND, state: u32) {
+    let mut abd = APPBARDATA {
+        lParam: LPARAM(state as isize),
+        ..appbar_data(primary)
+    };
+    SHAppBarMessage(ABM_SETSTATE, &mut abd);
+}
+
+pub fn wait_until_hidden() {
+    let hiding = HIDING.lock().ok().and_then(|mut h| h.take());
+    if let Some(h) = hiding.filter(|h| h.thread().id() != thread::current().id()) {
+        let _ = h.join();
+    }
+}
+
 pub fn hide() {
+    wait_until_hidden();
     HIDE_ENABLED.store(true, Ordering::Release);
-    let Some(primary) = find_primary_taskbar() else {
+    let Some(primary) = find_explorer_taskbar() else {
         log::warn!("Shell_TrayWnd not found when hiding taskbar");
         return;
     };
 
     unsafe {
         if !RESTORE_NEEDED.load(Ordering::Acquire) {
-            let mut get_abd = APPBARDATA {
-                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                hWnd: primary,
-                ..Default::default()
-            };
-            let prev = SHAppBarMessage(ABM_GETSTATE, &mut get_abd) as u32;
-            PREV_TASKBAR_STATE.store(prev, Ordering::Release);
+            save_prev_taskbar_state(primary);
         }
 
         RESTORE_NEEDED.store(true, Ordering::SeqCst);
         save_runtime_snapshot(true);
+    }
 
+    let raw = primary.0 as isize;
+    let finish = move || unsafe {
         if (PREV_TASKBAR_STATE.load(Ordering::Acquire) & ABS_AUTOHIDE) == 0 {
-            let mut set_abd = APPBARDATA {
-                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                hWnd: primary,
-                lParam: LPARAM(ABS_AUTOHIDE as isize),
-                ..Default::default()
-            };
-            SHAppBarMessage(ABM_SETSTATE, &mut set_abd);
+            set_taskbar_state(HWND(raw as *mut core::ffi::c_void), ABS_AUTOHIDE);
         }
 
         for tb in collect_all_taskbars() {
             let _ = ShowWindowAsync(tb, SW_HIDE);
         }
+        log::info!("Taskbar hidden");
+    };
+    // Explorer takes about 440 ms to answer, which would hold up the menu bar.
+    match thread::Builder::new().name("hide-taskbar".into()).spawn(finish) {
+        Ok(h) => {
+            if let Ok(mut hiding) = HIDING.lock() {
+                *hiding = Some(h);
+            }
+        }
+        Err(_) => finish(),
     }
-    log::info!("Taskbar hidden");
 }
 
 pub fn rehide_only() {
@@ -245,17 +278,10 @@ pub fn rehide_only() {
         return;
     }
     unsafe {
-        let taskbars = collect_all_taskbars();
-        let any_visible = taskbars.iter().any(|&tb| IsWindowVisible(tb).as_bool());
-        if any_visible && !RESTORE_NEEDED.load(Ordering::Acquire) {
-            if let Some(primary) = find_primary_taskbar() {
-                let mut get_abd = APPBARDATA {
-                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                    hWnd: primary,
-                    ..Default::default()
-                };
-                let prev = SHAppBarMessage(ABM_GETSTATE, &mut get_abd) as u32;
-                PREV_TASKBAR_STATE.store(prev, Ordering::Release);
+        let taskbars = collect_taskbars(true);
+        if !taskbars.is_empty() && !RESTORE_NEEDED.load(Ordering::Acquire) {
+            if let Some(primary) = find_explorer_taskbar() {
+                save_prev_taskbar_state(primary);
             }
             RESTORE_NEEDED.store(true, Ordering::SeqCst);
             save_runtime_snapshot(true);
@@ -281,25 +307,16 @@ pub fn rehide_only() {
 unsafe fn remove_all_appbars(hwnds: &[isize]) {
     for &raw in hwnds {
         if raw != 0 {
-            let mut abd = APPBARDATA {
-                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                hWnd: HWND(raw as *mut core::ffi::c_void),
-                ..Default::default()
-            };
-            SHAppBarMessage(ABM_REMOVE, &mut abd);
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            SHAppBarMessage(ABM_REMOVE, &mut appbar_data(hwnd));
         }
     }
 }
 
 unsafe fn restore_taskbars_state_and_show(prev_state: u32) {
-    if let Some(primary) = find_primary_taskbar() {
-        let mut abd = APPBARDATA {
-            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            hWnd: primary,
-            lParam: LPARAM(prev_state as isize),
-            ..Default::default()
-        };
-        SHAppBarMessage(ABM_SETSTATE, &mut abd);
+    wait_until_hidden();
+    if let Some(primary) = find_explorer_taskbar() {
+        set_taskbar_state(primary, prev_state);
     }
 
     for tb in collect_all_taskbars() {

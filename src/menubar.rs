@@ -33,13 +33,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{ABE_TOP, ABN_FULLSCREENAPP, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, EndMenu, GetCursorPos,
-    GetForegroundWindow, GetGUIThreadInfo, KillTimer, PostMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx,
+    AppendMenuW, CreatePopupMenu, DefWindowProcW, EndMenu, GetCursorPos,
+    GetForegroundWindow, GetGUIThreadInfo, KillTimer, PostMessageW, SetTimer, SetWindowPos, ShowWindow,
     GUITHREADINFO, GUI_POPUPMENUMODE, HTTRANSPARENT, HWND_BOTTOM, HWND_TOPMOST, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_SHOWNA, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_SHOWNA, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK,
     WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL,
+    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
     WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
 };
 
@@ -110,6 +109,49 @@ struct HitRect {
     x1: f32,
 }
 
+/// The part of the system state the bar draws. Read once per change, because
+/// `sysctrl::snapshot` asks Windows for the volume and power mode and is far slower than drawing.
+#[derive(PartialEq)]
+struct BarSnap {
+    wifi_off: bool,
+    bt_available: bool,
+    bt_on: bool,
+    muted: bool,
+    volume: f32,
+    song: Option<String>,
+}
+
+impl BarSnap {
+    fn read() -> Self {
+        let snap = sysctrl::snapshot();
+        Self {
+            wifi_off: snap.wifi_available && !snap.wifi_on,
+            bt_available: snap.bt_available,
+            bt_on: snap.bt_on,
+            muted: snap.muted,
+            volume: volume_step(snap.volume),
+            song: (snap.is_song() && snap.media_playing).then(|| {
+                if snap.media_artist.is_empty() {
+                    snap.media_title.clone()
+                } else {
+                    format!("{} — {}", snap.media_title, snap.media_artist)
+                }
+            }),
+        }
+    }
+}
+
+/// The volume icon only has three looks, so volume changes within one of them need no redraw.
+fn volume_step(vol: f32) -> f32 {
+    if vol <= 0.01 {
+        0.0
+    } else if vol > 0.45 {
+        1.0
+    } else {
+        0.3
+    }
+}
+
 struct MenuBarState {
     win: LayeredWindow,
     core_hwnd: HWND,
@@ -125,6 +167,9 @@ struct MenuBarState {
     active_app: String,
     battery_pct: Option<u8>,
     battery_charging: bool,
+    snap: BarSnap,
+    /// Key and image of the tray icons last drawn, to skip redraws for unpinned ones.
+    drawn_tray: Vec<(u64, Pixmap)>,
     hits: Vec<HitRect>,
     hovered: Option<HitKind>,
     tracking_leave: bool,
@@ -145,9 +190,15 @@ thread_local! {
     static MENUBAR: RefCell<Option<MenuBarState>> = const { RefCell::new(None) };
 }
 
-#[allow(dead_code)]
-pub fn hwnd() -> Option<HWND> {
-    MENUBAR.with(|m| m.borrow().as_ref().map(|s| s.win.hwnd))
+/// Runs `f` on the menu bar; `None` if it is missing or already borrowed.
+fn with_state<R>(f: impl FnOnce(&mut MenuBarState) -> R) -> Option<R> {
+    MENUBAR.with(|m| m.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// Battery percent (`None` without a battery) and whether it is charging.
+fn battery_state() -> (Option<u8>, bool) {
+    let (present, pct, charging, _) = sysctrl::read_battery();
+    (present.then_some(pct), charging)
 }
 
 pub fn compute_notch_bounds(wf: f32, scale: f32, notch_reserve_px: f32) -> (f32, f32) {
@@ -181,8 +232,7 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
     let palette = theme::current_palette(&cfg.theme);
     let wallpaper_top_dark = theme::wallpaper_top_is_dark(mon_w, mon_h);
     let bar_h = dip(cfg.menu_bar.height.max(20) as f32, scale);
-    let (bat_present, pct, chg, _) = sysctrl::read_battery();
-    let battery_pct = if bat_present { Some(pct) } else { None };
+    let (battery_pct, battery_charging) = battery_state();
 
     let mut state = MenuBarState {
         win,
@@ -198,7 +248,9 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
         wallpaper_top_dark,
         active_app: tracker::foreground_app_name(),
         battery_pct,
-        battery_charging: chg,
+        battery_charging,
+        snap: BarSnap::read(),
+        drawn_tray: Vec::new(),
         hits: Vec::new(),
         hovered: None,
         tracking_leave: false,
@@ -269,17 +321,14 @@ pub fn update_appbar_pos() {
 }
 
 pub fn set_fullscreen_lowered(lowered: bool) {
-    let hwnd = MENUBAR.with(|m| {
-        let Ok(mut guard) = m.try_borrow_mut() else {
-            return None;
-        };
-        let s = guard.as_mut()?;
+    let hwnd = with_state(|s| {
         if s.fullscreen_lowered == lowered {
             return None;
         }
         s.fullscreen_lowered = lowered;
         Some(s.win.hwnd)
-    });
+    })
+    .flatten();
     if let Some(hwnd) = hwnd {
         if lowered {
             flyout::hide();
@@ -307,37 +356,25 @@ pub fn on_foreground_changed() {
         return;
     }
     let name = tracker::foreground_app_name();
-    MENUBAR.with(|m| {
-        if let Ok(mut guard) = m.try_borrow_mut() {
-            if let Some(s) = guard.as_mut() {
-                s.last_app = fg;
-                if s.active_app != name {
-                    s.active_app = name;
-                    s.render();
-                }
-            }
+    with_state(|s| {
+        s.last_app = fg;
+        if s.active_app != name {
+            s.active_app = name;
+            s.render();
         }
     });
 }
 
 pub fn on_theme_changed() {
-    MENUBAR.with(|m| {
-        if let Ok(mut guard) = m.try_borrow_mut() {
-            if let Some(s) = guard.as_mut() {
-                s.palette = theme::current_palette(&s.cfg.theme);
-                s.wallpaper_top_dark = theme::wallpaper_top_is_dark(s.mon_w, s.mon_h);
-                s.render();
-            }
-        }
+    with_state(|s| {
+        s.palette = theme::current_palette(&s.cfg.theme);
+        s.wallpaper_top_dark = theme::wallpaper_top_is_dark(s.mon_w, s.mon_h);
+        s.render();
     });
 }
 
 pub fn on_display_changed() {
-    let hwnd = MENUBAR.with(|m| {
-        let Ok(mut guard) = m.try_borrow_mut() else {
-            return None;
-        };
-        let s = guard.as_mut()?;
+    let hwnd = with_state(|s| {
         let (mon_left, mon_top, mon_w, mon_h, scale) = primary_monitor_info();
         s.mon_left = mon_left;
         s.mon_top = mon_top;
@@ -347,7 +384,7 @@ pub fn on_display_changed() {
         s.bar_h = dip(s.cfg.menu_bar.height.max(20) as f32, scale);
         s.wallpaper_top_dark = theme::wallpaper_top_is_dark(mon_w, mon_h);
         s.render();
-        Some(s.win.hwnd)
+        s.win.hwnd
     });
     if hwnd.is_some() {
         update_appbar_pos();
@@ -355,58 +392,56 @@ pub fn on_display_changed() {
 }
 
 pub fn on_wallpaper_changed() {
-    MENUBAR.with(|m| {
-        if let Ok(mut guard) = m.try_borrow_mut() {
-            if let Some(s) = guard.as_mut() {
-                s.wallpaper_top_dark = theme::wallpaper_top_is_dark(s.mon_w, s.mon_h);
-                s.render();
-            }
-        }
+    with_state(|s| {
+        s.wallpaper_top_dark = theme::wallpaper_top_is_dark(s.mon_w, s.mon_h);
+        s.render();
     });
 }
 
 pub fn on_sysctrl_updated() {
-    MENUBAR.with(|m| {
-        if let Ok(mut guard) = m.try_borrow_mut() {
-            if let Some(s) = guard.as_mut() {
-                let (bat_present, pct, chg, _) = sysctrl::read_battery();
-                s.battery_pct = if bat_present { Some(pct) } else { None };
-                s.battery_charging = chg;
-                s.render();
-            }
+    if with_state(|_| ()).is_none() {
+        return;
+    }
+    let snap = BarSnap::read();
+    let battery = battery_state();
+    with_state(|s| {
+        if s.snap != snap || (s.battery_pct, s.battery_charging) != battery {
+            s.snap = snap;
+            (s.battery_pct, s.battery_charging) = battery;
+            s.render();
+        }
+    });
+}
+
+fn refresh_battery() {
+    let battery = battery_state();
+    with_state(|s| {
+        if (s.battery_pct, s.battery_charging) != battery {
+            (s.battery_pct, s.battery_charging) = battery;
+            s.render();
         }
     });
 }
 
 pub fn refresh_systray() {
-    MENUBAR.with(|m| {
-        if let Ok(mut guard) = m.try_borrow_mut() {
-            if let Some(s) = guard.as_mut() {
-                s.render();
-            }
+    with_state(|s| {
+        let pinned = pinned_tray_icons(&s.cfg);
+        let drawn = s.drawn_tray.iter().map(|(key, icon)| (*key, icon));
+        if !pinned.iter().map(|i| (i.key, &i.icon)).eq(drawn) {
+            s.render();
         }
     });
 }
 
 pub fn refresh_plugins() {
-    MENUBAR.with(|m| {
-        if let Ok(mut guard) = m.try_borrow_mut() {
-            if let Some(s) = guard.as_mut() {
-                s.render();
-            }
-        }
-    });
+    with_state(|s| s.render());
 }
 
 pub fn set_active_flyout(kind: Option<FlyoutKind>) {
-    MENUBAR.with(|m| {
-        if let Ok(mut guard) = m.try_borrow_mut() {
-            if let Some(s) = guard.as_mut() {
-                if s.active_flyout != kind {
-                    s.active_flyout = kind;
-                    s.render();
-                }
-            }
+    with_state(|s| {
+        if s.active_flyout != kind {
+            s.active_flyout = kind;
+            s.render();
         }
     });
 }
@@ -424,11 +459,9 @@ pub fn apply_config(cfg: &Config, core_hwnd: HWND) {
         return;
     }
 
-    let hwnd_and_fmt = MENUBAR.with(|m| {
-        let Ok(mut guard) = m.try_borrow_mut() else {
-            return None;
-        };
-        let s = guard.as_mut()?;
+    let snap = BarSnap::read();
+    let hwnd_and_fmt = with_state(|s| {
+        s.snap = snap;
         let (mon_left, mon_top, mon_w, mon_h, scale) = primary_monitor_info();
         s.cfg = cfg.clone();
         s.palette = theme::current_palette(&cfg.theme);
@@ -440,7 +473,7 @@ pub fn apply_config(cfg: &Config, core_hwnd: HWND) {
         s.scale = scale;
         s.bar_h = dip(cfg.menu_bar.height.max(20) as f32, scale);
         s.render();
-        Some((s.win.hwnd, cfg.menu_bar.clock_format.clone()))
+        (s.win.hwnd, cfg.menu_bar.clock_format.clone())
     });
 
     if let Some((h, fmt)) = hwnd_and_fmt {
@@ -464,15 +497,12 @@ pub fn open_apple_menu_from_core() {
 /// Runs a blocking popup menu with its title highlighted, then opens the title the mouse moved to.
 fn run_menu(hwnd: HWND, kind: HitKind, show: impl FnOnce()) {
     let set_active = |active: Option<HitKind>| {
-        MENUBAR.with(|m| {
-            let Ok(mut guard) = m.try_borrow_mut() else {
-                return None;
-            };
-            let s = guard.as_mut()?;
+        with_state(|s| {
             s.active_menu = active;
             s.render();
             s.menu_switch.take()
         })
+        .flatten()
     };
     set_active(Some(kind));
     unsafe {
@@ -501,18 +531,12 @@ unsafe fn poll_menu_switch() {
     {
         return;
     }
-    let switch = MENUBAR.with(|m| {
-        let Ok(mut guard) = m.try_borrow_mut() else {
-            return false;
-        };
-        let Some(s) = guard.as_mut() else {
-            return false;
-        };
+    let switch = with_state(|s| {
         if pt.y < s.mon_top || pt.y >= s.mon_top + s.bar_h {
             return false;
         }
         let mx = (pt.x - s.mon_left) as f32;
-        let Some(kind) = s.hits.iter().find(|h| mx >= h.x0 && mx <= h.x1).map(|h| h.kind) else {
+        let Some(kind) = s.hit_at(mx).map(|h| h.kind) else {
             return false;
         };
         if !kind.opens_on_hover() || s.active_menu == Some(kind) {
@@ -520,7 +544,8 @@ unsafe fn poll_menu_switch() {
         }
         s.menu_switch = Some(kind);
         true
-    });
+    })
+    .unwrap_or(false);
     if switch {
         let _ = EndMenu();
     }
@@ -528,24 +553,16 @@ unsafe fn poll_menu_switch() {
 
 /// Opens the menu or panel behind `kind`, or clicks its tray icon.
 fn open_hit(kind: HitKind) {
-    let info = MENUBAR.with(|m| {
-        let Ok(mut guard) = m.try_borrow_mut() else {
-            return None;
-        };
-        let s = guard.as_mut()?;
+    let info = with_state(|s| {
         let h = s.hits.iter().find(|h| h.kind == kind)?;
-        let rect = RECT {
-            left: s.mon_left + h.x0.round() as i32,
-            top: s.mon_top,
-            right: s.mon_left + h.x1.round() as i32,
-            bottom: s.mon_top + s.bar_h,
-        };
+        let rect = s.screen_rect(h);
         let anchor_cx = s.mon_left + ((h.x0 + h.x1) * 0.5).round() as i32;
         if let HitKind::AppMenu(am_kind) = kind {
             s.app_menu_pending = Some((am_kind, rect.left, rect.bottom));
         }
         Some((s.core_hwnd, anchor_cx, rect))
-    });
+    })
+    .flatten();
     let Some((core_hwnd, anchor_cx, rect)) = info else {
         return;
     };
@@ -571,14 +588,11 @@ fn open_hit(kind: HitKind) {
 }
 
 pub fn open_app_submenu_from_core() {
-    let info = MENUBAR.with(|m| {
-        let Ok(mut guard) = m.try_borrow_mut() else {
-            return None;
-        };
-        let s = guard.as_mut()?;
+    let info = with_state(|s| {
         let (kind, sx, sy) = s.app_menu_pending.take()?;
         Some((s.win.hwnd, s.core_hwnd, kind, sx, sy, s.last_app, s.active_app.clone()))
-    });
+    })
+    .flatten();
     if let Some((hwnd, core_hwnd, kind, sx, sy, target, app_name)) = info {
         run_menu(hwnd, HitKind::AppMenu(kind), || {
             appmenu::show(hwnd, sx, sy, core_hwnd, target, &app_name, kind)
@@ -612,19 +626,9 @@ pub fn open_context_menu_from_core() {
         let _ = AppendMenuW(hmenu, MF_STRING, CTX_RELOAD_CONFIG, w!("Reload Config"));
         let _ = AppendMenuW(hmenu, MF_STRING, CTX_QUIT, w!("Quit Sapling"));
 
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(
-            hmenu,
-            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
-            sx,
-            sy,
-            hwnd,
-            None,
-        );
-        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(hmenu);
+        let cmd = tray::run_popup_menu(hmenu, hwnd, sx, sy);
 
-        match cmd.0 as usize {
+        match cmd {
             CTX_TASKMGR => crate::launcher::open("taskmgr.exe"),
             CTX_SOUND => crate::launcher::open("ms-settings:sound"),
             CTX_WIFI => crate::launcher::open("ms-settings:network-wifi"),
@@ -644,6 +648,27 @@ pub fn open_context_menu_from_core() {
 }
 
 impl MenuBarState {
+    fn hit_at(&self, mx: f32) -> Option<&HitRect> {
+        self.hits.iter().find(|h| mx >= h.x0 && mx <= h.x1)
+    }
+
+    fn screen_rect(&self, h: &HitRect) -> RECT {
+        RECT {
+            left: self.mon_left + h.x0.round() as i32,
+            top: self.mon_top,
+            right: self.mon_left + h.x1.round() as i32,
+            bottom: self.mon_top + self.bar_h,
+        }
+    }
+
+    fn pinned_tray_at(&self, mx: f32) -> Option<(u64, RECT)> {
+        let h = self.hit_at(mx)?;
+        match h.kind {
+            HitKind::PinnedTray(key) => Some((key, self.screen_rect(h))),
+            _ => None,
+        }
+    }
+
     fn pill_highlight_color(&self, active: bool) -> Color {
         let dark_bg = if self.cfg.menu_bar.transparent {
             self.wallpaper_top_dark.unwrap_or(self.palette.is_dark)
@@ -657,7 +682,8 @@ impl MenuBarState {
         }
     }
 
-    fn draw_item_pill(&self, pm: &mut Pixmap, kind: HitKind, x0: f32, x1: f32, hf: f32) {
+    /// Registers a clickable item and draws its highlight; call it before drawing the item itself.
+    fn add_item(&mut self, pm: &mut Pixmap, kind: HitKind, x0: f32, x1: f32, hf: f32) {
         let is_active = (kind.flyout_kind().is_some() && kind.flyout_kind() == self.active_flyout)
             || self.active_menu == Some(kind);
         let is_hovered = self.hovered == Some(kind);
@@ -669,6 +695,7 @@ impl MenuBarState {
                 fill_path(pm, &p, self.pill_highlight_color(is_active));
             }
         }
+        self.hits.push(HitRect { kind, x0, x1 });
     }
 
     fn render(&mut self) {
@@ -685,9 +712,7 @@ impl MenuBarState {
 
         let (bg_color, border_color, fg_color, shadow_col) =
             menubar_style(&self.palette, transparent, self.wallpaper_top_dark);
-        if let Some(bg) = rounded_rect(0.0, 0.0, wf, hf, 0.0) {
-            fill_path(&mut pm, &bg, bg_color);
-        }
+        pm.fill(bg_color);
         if let Some(bc) = border_color {
             if let Some(line) = rounded_rect(0.0, hf - 1.0, wf, 1.0, 0.0) {
                 fill_path(&mut pm, &line, bc);
@@ -699,14 +724,14 @@ impl MenuBarState {
         let notch_reserve = crate::notch::reserved_center_width_px(&self.cfg, s);
         let (menu_max_x, right_min_x) = compute_notch_bounds(wf, s, notch_reserve);
 
-        // Left: 14 dip 2x2 squircle logo rendered via 4x SSAA
+        // Left: 18 dip leaf logo rendered via 4x SSAA
         let pad_x = 12.0 * s;
         let logo_w = 18.0 * s;
         let logo_h = 18.0 * s;
         let lx = pad_x;
         let lx0 = lx - 6.0 * s;
         let lx1 = lx + logo_w + 6.0 * s;
-        self.draw_item_pill(&mut pm, HitKind::Logo, lx0, lx1, hf);
+        self.add_item(&mut pm, HitKind::Logo, lx0, lx1, hf);
         draw_logo_ssaa(
             &mut pm,
             lx.round() as i32,
@@ -715,11 +740,6 @@ impl MenuBarState {
             fg_color,
             shadow_col,
         );
-        self.hits.push(HitRect {
-            kind: HitKind::Logo,
-            x0: lx0,
-            x1: lx1,
-        });
         self.logo_bottom_screen = (self.mon_left + lx.round() as i32, self.mon_top + self.bar_h);
 
         // Bold (Geist SemiBold) active app name
@@ -734,13 +754,13 @@ impl MenuBarState {
         };
         let fitted_app = fit_ellipsis(&self.active_app, app_font, FontKind::Bold, app_max_w);
         let (fitted_w, _) = measure(&fitted_app, app_font, FontKind::Bold);
-        let app_hit = HitRect {
-            kind: HitKind::AppMenu(AppMenuKind::App),
-            x0: app_x - 6.0 * s,
-            x1: app_x + fitted_w + 6.0 * s,
-        };
-        self.draw_item_pill(&mut pm, app_hit.kind, app_hit.x0, app_hit.x1, hf);
-        self.hits.push(app_hit);
+        self.add_item(
+            &mut pm,
+            HitKind::AppMenu(AppMenuKind::App),
+            app_x - 6.0 * s,
+            app_x + fitted_w + 6.0 * s,
+            hf,
+        );
         draw_bar_text(
             &mut pm,
             &fitted_app,
@@ -765,7 +785,7 @@ impl MenuBarState {
             }
             let mx0 = menu_x - 6.0 * s;
             let mx1 = menu_x + mw + 6.0 * s;
-            self.draw_item_pill(&mut pm, HitKind::AppMenu(kind), mx0, mx1, hf);
+            self.add_item(&mut pm, HitKind::AppMenu(kind), mx0, mx1, hf);
             draw_bar_text(
                 &mut pm,
                 lbl,
@@ -776,16 +796,10 @@ impl MenuBarState {
                 fg_color,
                 shadow_col,
             );
-            self.hits.push(HitRect {
-                kind: HitKind::AppMenu(kind),
-                x0: mx0,
-                x1: mx1,
-            });
             menu_x += mw + 14.0 * s;
         }
 
         // Right side, right-to-left
-        let snap = sysctrl::snapshot();
         let mut dimmed_text = fg_color;
         dimmed_text.set_alpha(0.45);
 
@@ -800,7 +814,7 @@ impl MenuBarState {
         let cx = rx - cw;
         let cx0 = cx - 6.0 * s;
         let cx1 = rx + 6.0 * s;
-        self.draw_item_pill(&mut pm, HitKind::Clock, cx0, cx1, hf);
+        self.add_item(&mut pm, HitKind::Clock, cx0, cx1, hf);
         let cy = (hf - ch) * 0.5 - 0.5 * s;
         draw_bar_text(
             &mut pm,
@@ -812,11 +826,6 @@ impl MenuBarState {
             fg_color,
             shadow_col,
         );
-        self.hits.push(HitRect {
-            kind: HitKind::Clock,
-            x0: cx0,
-            x1: cx1,
-        });
         rx = cx - gap;
 
         // 2. Search (16x16 dip 4x SSAA)
@@ -824,7 +833,7 @@ impl MenuBarState {
         let sx = rx - search_w;
         let sx0 = sx - 5.0 * s;
         let sx1 = rx + 5.0 * s;
-        self.draw_item_pill(&mut pm, HitKind::Search, sx0, sx1, hf);
+        self.add_item(&mut pm, HitKind::Search, sx0, sx1, hf);
         draw_search_ssaa(
             &mut pm,
             sx.round() as i32,
@@ -833,11 +842,6 @@ impl MenuBarState {
             fg_color,
             shadow_col,
         );
-        self.hits.push(HitRect {
-            kind: HitKind::Search,
-            x0: sx0,
-            x1: sx1,
-        });
         rx = sx - gap;
 
         // 3. Control Center (18x16 dip 4x SSAA)
@@ -845,7 +849,7 @@ impl MenuBarState {
         let cc_x = rx - cc_w;
         let cc_x0 = cc_x - 5.0 * s;
         let cc_x1 = rx + 5.0 * s;
-        self.draw_item_pill(&mut pm, HitKind::ControlCenter, cc_x0, cc_x1, hf);
+        self.add_item(&mut pm, HitKind::ControlCenter, cc_x0, cc_x1, hf);
         draw_control_center_ssaa(
             &mut pm,
             cc_x.round() as i32,
@@ -854,11 +858,6 @@ impl MenuBarState {
             fg_color,
             shadow_col,
         );
-        self.hits.push(HitRect {
-            kind: HitKind::ControlCenter,
-            x0: cc_x0,
-            x1: cc_x1,
-        });
         rx = cc_x - gap;
 
         // 4. Battery (24x14 dip 4x SSAA)
@@ -873,7 +872,7 @@ impl MenuBarState {
                 let hit_x0 = bx0 - 5.0 * s;
                 let hit_x1 = rx + 5.0 * s;
                 if hit_x0 >= right_min_x {
-                    self.draw_item_pill(&mut pm, HitKind::Battery, hit_x0, hit_x1, hf);
+                    self.add_item(&mut pm, HitKind::Battery, hit_x0, hit_x1, hf);
                     draw_bar_text(
                         &mut pm,
                         &pct_str,
@@ -894,11 +893,6 @@ impl MenuBarState {
                         fg_color,
                         shadow_col,
                     );
-                    self.hits.push(HitRect {
-                        kind: HitKind::Battery,
-                        x0: hit_x0,
-                        x1: hit_x1,
-                    });
                     rx = bx0 - gap;
                 }
             }
@@ -911,8 +905,8 @@ impl MenuBarState {
             let wx0 = wx - 5.0 * s;
             let wx1 = rx + 5.0 * s;
             if wx0 >= right_min_x {
-                self.draw_item_pill(&mut pm, HitKind::Wifi, wx0, wx1, hf);
-                let wifi_off = snap.wifi_available && !snap.wifi_on;
+                self.add_item(&mut pm, HitKind::Wifi, wx0, wx1, hf);
+                let wifi_off = self.snap.wifi_off;
                 let wifi_col = if wifi_off { dimmed_text } else { fg_color };
                 draw_wifi_ssaa(
                     &mut pm,
@@ -923,11 +917,6 @@ impl MenuBarState {
                     wifi_off,
                     shadow_col,
                 );
-                self.hits.push(HitRect {
-                    kind: HitKind::Wifi,
-                    x0: wx0,
-                    x1: wx1,
-                });
                 rx = wx - gap;
             }
         }
@@ -939,35 +928,30 @@ impl MenuBarState {
             let vx0 = vx - 5.0 * s;
             let vx1 = rx + 5.0 * s;
             if vx0 >= right_min_x {
-                self.draw_item_pill(&mut pm, HitKind::Volume, vx0, vx1, hf);
+                self.add_item(&mut pm, HitKind::Volume, vx0, vx1, hf);
                 draw_volume_ssaa(
                     &mut pm,
                     vx.round() as i32,
                     ((hf - 15.0 * s) * 0.5).round() as i32,
                     s,
-                    snap.muted,
-                    snap.volume,
+                    self.snap.muted,
+                    self.snap.volume,
                     fg_color,
                     shadow_col,
                 );
-                self.hits.push(HitRect {
-                    kind: HitKind::Volume,
-                    x0: vx0,
-                    x1: vx1,
-                });
                 rx = vx - gap;
             }
         }
 
         // 7. Bluetooth (13x16 dip 4x SSAA)
-        if self.cfg.menu_bar.show_bluetooth && snap.bt_available {
+        if self.cfg.menu_bar.show_bluetooth && self.snap.bt_available {
             let bt_w = 13.0 * s;
             let btx = rx - bt_w;
             let btx0 = btx - 5.0 * s;
             let btx1 = rx + 5.0 * s;
             if btx0 >= right_min_x {
-                self.draw_item_pill(&mut pm, HitKind::Bluetooth, btx0, btx1, hf);
-                let bt_col = if snap.bt_on { fg_color } else { dimmed_text };
+                self.add_item(&mut pm, HitKind::Bluetooth, btx0, btx1, hf);
+                let bt_col = if self.snap.bt_on { fg_color } else { dimmed_text };
                 draw_bluetooth_ssaa(
                     &mut pm,
                     btx.round() as i32,
@@ -976,21 +960,12 @@ impl MenuBarState {
                     bt_col,
                     shadow_col,
                 );
-                self.hits.push(HitRect {
-                    kind: HitKind::Bluetooth,
-                    x0: btx0,
-                    x1: btx1,
-                });
                 rx = btx - gap;
             }
         }
 
         // 8. Pinned System Tray Icons (ordered left-to-right per pinned_tray_order, laid out right-to-left)
-        let mut pinned_tray: Vec<systray::TrayAppIcon> = systray::snapshot()
-            .into_iter()
-            .filter(|icon| self.cfg.menu_bar.tray_visibility(&icon.app_id) == TrayVisibility::MenuBar)
-            .collect();
-        sort_pinned_tray_icons(&mut pinned_tray, &self.cfg.menu_bar.pinned_tray_order);
+        let pinned_tray = pinned_tray_icons(&self.cfg);
 
         let icon_px = dip(16.0, s).max(1) as u32;
         let tray_pad = 5.0 * s;
@@ -1006,7 +981,7 @@ impl MenuBarState {
                 hit_collision = true;
                 break;
             }
-            self.draw_item_pill(&mut pm, HitKind::PinnedTray(tray_icon.key), px0, px1, hf);
+            self.add_item(&mut pm, HitKind::PinnedTray(tray_icon.key), px0, px1, hf);
             let rule = self.cfg.menu_bar.tray_rule(&tray_icon.app_id);
             let style = rule.map(|r| r.icon_style).unwrap_or(TrayIconStyle::AutoMono);
             let rendered = rule
@@ -1040,17 +1015,14 @@ impl MenuBarState {
                 Transform::identity(),
                 None,
             );
-            self.hits.push(HitRect {
-                kind: HitKind::PinnedTray(tray_icon.key),
-                x0: px0,
-                x1: px1,
-            });
             rx = px - tray_gap;
             drew_any_tray = true;
         }
         if drew_any_tray && !hit_collision {
             rx -= gap - tray_gap;
         }
+
+        self.drawn_tray = pinned_tray.into_iter().map(|i| (i.key, i.icon)).collect();
 
         // 9. Status Plugins (first plugin leftmost, laid out right-to-left)
         if !hit_collision {
@@ -1095,7 +1067,7 @@ impl MenuBarState {
                 if px0 < right_min_x {
                     break;
                 }
-                self.draw_item_pill(&mut pm, HitKind::Plugin(idx), px0, px1, hf);
+                self.add_item(&mut pm, HitKind::Plugin(idx), px0, px1, hf);
                 let mut draw_x = px;
                 if let Some(icon_name) = icon_str {
                     let iy = (hf - plugin_icon_sz) * 0.5;
@@ -1126,32 +1098,23 @@ impl MenuBarState {
                         shadow_col,
                     );
                 }
-                self.hits.push(HitRect {
-                    kind: HitKind::Plugin(idx),
-                    x0: px0,
-                    x1: px1,
-                });
                 rx = px - gap;
             }
         }
 
         // 10. Current song
-        if !hit_collision && self.cfg.menu_bar.show_song && snap.is_song() && snap.media_playing {
+        let song = self.snap.song.as_deref().filter(|_| !hit_collision && self.cfg.menu_bar.show_song);
+        if let Some(label) = song {
             let font = 12.0 * s;
             let icon_w = 11.0 * s;
-            let label = if snap.media_artist.is_empty() {
-                snap.media_title.clone()
-            } else {
-                format!("{} — {}", snap.media_title, snap.media_artist)
-            };
             let room = (rx - right_min_x - icon_w - 17.0 * s).min(200.0 * s);
             if room >= 60.0 * s {
-                let text = fit_ellipsis(&label, font, FontKind::Medium, room);
+                let text = fit_ellipsis(label, font, FontKind::Medium, room);
                 let (tw, th) = measure(&text, font, FontKind::Medium);
                 let tx = rx - tw;
                 let ix = tx - 5.0 * s - icon_w;
                 let (x0, x1) = (ix - 6.0 * s, rx + 6.0 * s);
-                self.draw_item_pill(&mut pm, HitKind::Song, x0, x1, hf);
+                self.add_item(&mut pm, HitKind::Song, x0, x1, hf);
                 draw_note_ssaa(
                     &mut pm,
                     ix.round() as i32,
@@ -1170,12 +1133,19 @@ impl MenuBarState {
                     fg_color,
                     shadow_col,
                 );
-                self.hits.push(HitRect { kind: HitKind::Song, x0, x1 });
             }
         }
 
         self.win.present(self.mon_left, self.mon_top, &pm);
     }
+}
+
+/// Tray icons shown in the bar, left to right.
+fn pinned_tray_icons(cfg: &Config) -> Vec<systray::TrayAppIcon> {
+    let mut icons = systray::snapshot();
+    icons.retain(|icon| cfg.menu_bar.tray_visibility(&icon.app_id) == TrayVisibility::MenuBar);
+    sort_pinned_tray_icons(&mut icons, &cfg.menu_bar.pinned_tray_order);
+    icons
 }
 
 fn sort_pinned_tray_icons(icons: &mut [systray::TrayAppIcon], order: &[String]) {
@@ -1235,19 +1205,9 @@ fn show_pinned_tray_menu(hwnd: HWND, core_hwnd: HWND, sx: i32, sy: i32, key: u64
             w!("Open Menu Bar Settings…"),
         );
 
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(
-            hmenu,
-            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
-            sx,
-            sy,
-            hwnd,
-            None,
-        );
-        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(hmenu);
+        let cmd = tray::run_popup_menu(hmenu, hwnd, sx, sy);
 
-        match cmd.0 as usize {
+        match cmd {
             CTX_TRAY_HIDE => {
                 let mut cfg = config::load_or_create();
                 cfg.menu_bar
@@ -1310,19 +1270,9 @@ fn show_plugin_menu(hwnd: HWND, core_hwnd: HWND, sx: i32, sy: i32, plugin_id: &s
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(hmenu, MF_STRING, CTX_PLUGIN_DISABLE, w!("Disable Plugin"));
 
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(
-            hmenu,
-            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
-            sx,
-            sy,
-            hwnd,
-            None,
-        );
-        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(hmenu);
+        let cmd = tray::run_popup_menu(hmenu, hwnd, sx, sy);
 
-        match cmd.0 as usize {
+        match cmd {
             CTX_PLUGIN_REFRESH => plugins::trigger_refresh(plugin_id),
             CTX_PLUGIN_OPEN_FOLDER => crate::launcher::open(dir),
             CTX_PLUGIN_DISABLE => {
@@ -1736,67 +1686,30 @@ unsafe extern "system" fn menubar_wndproc(
         WM_TIMER => {
             match wparam.0 {
                 TIMER_CLOCK => {
-                    let fmt = MENUBAR.with(|m| {
-                        if let Ok(mut guard) = m.try_borrow_mut() {
-                            if let Some(s) = guard.as_mut() {
-                                s.render();
-                                return Some(s.cfg.menu_bar.clock_format.clone());
-                            }
-                        }
-                        None
+                    let snap = BarSnap::read();
+                    let fmt = with_state(|s| {
+                        s.snap = snap;
+                        s.render();
+                        s.cfg.menu_bar.clock_format.clone()
                     });
                     if let Some(f) = fmt {
                         schedule_clock_timer(hwnd, &f);
                     }
                 }
                 TIMER_MENU_SWITCH => poll_menu_switch(),
-                TIMER_BATTERY => {
-                    let (bat_present, pct, chg, _) = sysctrl::read_battery();
-                    let next_pct = if bat_present { Some(pct) } else { None };
-                    MENUBAR.with(|m| {
-                        if let Ok(mut guard) = m.try_borrow_mut() {
-                            if let Some(s) = guard.as_mut() {
-                                if s.battery_pct != next_pct || s.battery_charging != chg {
-                                    s.battery_pct = next_pct;
-                                    s.battery_charging = chg;
-                                    s.render();
-                                }
-                            }
-                        }
-                    });
-                }
+                TIMER_BATTERY => refresh_battery(),
                 _ => {}
             }
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
-            let (bat_present, pct, chg, _) = sysctrl::read_battery();
-            let next_pct = if bat_present { Some(pct) } else { None };
-            MENUBAR.with(|m| {
-                if let Ok(mut guard) = m.try_borrow_mut() {
-                    if let Some(s) = guard.as_mut() {
-                        s.battery_pct = next_pct;
-                        s.battery_charging = chg;
-                        s.render();
-                    }
-                }
-            });
+            refresh_battery();
             LRESULT(1)
         }
         WM_MOUSEMOVE => {
             let mx = (lparam.0 as i16) as f32;
-            let (need_track, switch_to) = MENUBAR.with(|m| {
-                let Ok(mut guard) = m.try_borrow_mut() else {
-                    return (false, None);
-                };
-                let Some(s) = guard.as_mut() else {
-                    return (false, None);
-                };
-                let next = s
-                    .hits
-                    .iter()
-                    .find(|h| mx >= h.x0 && mx <= h.x1)
-                    .map(|h| h.kind);
+            let (need_track, switch_to) = with_state(|s| {
+                let next = s.hit_at(mx).map(|h| h.kind);
                 let mut switch_to = None;
                 if next != s.hovered {
                     switch_to = next.filter(|k| {
@@ -1808,7 +1721,8 @@ unsafe extern "system" fn menubar_wndproc(
                     s.render();
                 }
                 (!std::mem::replace(&mut s.tracking_leave, true), switch_to)
-            });
+            })
+            .unwrap_or_default();
             if need_track {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1824,14 +1738,10 @@ unsafe extern "system" fn menubar_wndproc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            MENUBAR.with(|m| {
-                if let Ok(mut guard) = m.try_borrow_mut() {
-                    if let Some(s) = guard.as_mut() {
-                        s.tracking_leave = false;
-                        if s.hovered.take().is_some() {
-                            s.render();
-                        }
-                    }
+            with_state(|s| {
+                s.tracking_leave = false;
+                if s.hovered.take().is_some() {
+                    s.render();
                 }
             });
             LRESULT(0)
@@ -1847,11 +1757,7 @@ unsafe extern "system" fn menubar_wndproc(
                     return false;
                 };
                 let mx = (screen_x - s.mon_left) as f32;
-                s.hits
-                    .iter()
-                    .find(|h| mx >= h.x0 && mx <= h.x1)
-                    .map(|h| h.kind == HitKind::Volume)
-                    .unwrap_or(false)
+                s.hit_at(mx).is_some_and(|h| h.kind == HitKind::Volume)
             });
             if on_vol && delta != 0 {
                 sysctrl::step_volume(if delta > 0 { 0.05 } else { -0.05 });
@@ -1864,25 +1770,12 @@ unsafe extern "system" fn menubar_wndproc(
         }
         WM_LBUTTONDBLCLK => {
             let mx = (lparam.0 as i16) as f32;
-            let hit = MENUBAR.with(|m| {
-                let Ok(mut guard) = m.try_borrow_mut() else {
-                    return None;
-                };
-                let s = guard.as_mut()?;
-                let h = s.hits.iter().find(|h| mx >= h.x0 && mx <= h.x1)?;
-                if let HitKind::PinnedTray(key) = h.kind {
-                    s.suppress_next_lbuttonup = true;
-                    let rect = RECT {
-                        left: s.mon_left + h.x0.round() as i32,
-                        top: s.mon_top,
-                        right: s.mon_left + h.x1.round() as i32,
-                        bottom: s.mon_top + s.bar_h,
-                    };
-                    Some((key, rect))
-                } else {
-                    None
-                }
-            });
+            let hit = with_state(|s| {
+                let hit = s.pinned_tray_at(mx)?;
+                s.suppress_next_lbuttonup = true;
+                Some(hit)
+            })
+            .flatten();
             if let Some((key, rect)) = hit {
                 flyout::hide();
                 systray::send_click(key, TrayClickKind::DoubleLeft, rect);
@@ -1891,24 +1784,7 @@ unsafe extern "system" fn menubar_wndproc(
         }
         WM_MBUTTONUP => {
             let mx = (lparam.0 as i16) as f32;
-            let hit = MENUBAR.with(|m| {
-                let Ok(guard) = m.try_borrow() else {
-                    return None;
-                };
-                let s = guard.as_ref()?;
-                let h = s.hits.iter().find(|h| mx >= h.x0 && mx <= h.x1)?;
-                if let HitKind::PinnedTray(key) = h.kind {
-                    let rect = RECT {
-                        left: s.mon_left + h.x0.round() as i32,
-                        top: s.mon_top,
-                        right: s.mon_left + h.x1.round() as i32,
-                        bottom: s.mon_top + s.bar_h,
-                    };
-                    Some((key, rect))
-                } else {
-                    None
-                }
-            });
+            let hit = MENUBAR.with(|m| m.try_borrow().ok()?.as_ref()?.pinned_tray_at(mx));
             if let Some((key, rect)) = hit {
                 flyout::hide();
                 systray::send_click(key, TrayClickKind::Middle, rect);
@@ -1916,20 +1792,8 @@ unsafe extern "system" fn menubar_wndproc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let suppressed = MENUBAR.with(|m| {
-                let Ok(mut guard) = m.try_borrow_mut() else {
-                    return false;
-                };
-                let Some(s) = guard.as_mut() else {
-                    return false;
-                };
-                if s.suppress_next_lbuttonup {
-                    s.suppress_next_lbuttonup = false;
-                    true
-                } else {
-                    false
-                }
-            });
+            let suppressed =
+                with_state(|s| std::mem::take(&mut s.suppress_next_lbuttonup)).unwrap_or(false);
             if suppressed {
                 return LRESULT(0);
             }
@@ -1937,8 +1801,7 @@ unsafe extern "system" fn menubar_wndproc(
             let mx = (lparam.0 as i16) as f32;
             let kind = MENUBAR.with(|m| {
                 let guard = m.try_borrow().ok()?;
-                let hits = &guard.as_ref()?.hits;
-                hits.iter().find(|h| mx >= h.x0 && mx <= h.x1).map(|h| h.kind)
+                guard.as_ref()?.hit_at(mx).map(|h| h.kind)
             });
             if let Some(kind) = kind {
                 open_hit(kind);
@@ -1947,30 +1810,13 @@ unsafe extern "system" fn menubar_wndproc(
         }
         WM_RBUTTONUP => {
             let mx = (lparam.0 as i16) as i32;
-            let mxf = mx as f32;
             let shift_held = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-            let info = MENUBAR.with(|m| {
-                let Ok(mut guard) = m.try_borrow_mut() else {
-                    return None;
-                };
-                let s = guard.as_mut()?;
+            let info = with_state(|s| {
                 let sx = s.mon_left + mx;
                 let bar_bottom = s.mon_top + s.bar_h;
                 s.rclick_anchor_screen = (sx, bar_bottom);
-                let hit = s
-                    .hits
-                    .iter()
-                    .find(|h| mxf >= h.x0 && mxf <= h.x1)
-                    .map(|h| {
-                        let rect = RECT {
-                            left: s.mon_left + h.x0.round() as i32,
-                            top: s.mon_top,
-                            right: s.mon_left + h.x1.round() as i32,
-                            bottom: bar_bottom,
-                        };
-                        (h.kind, rect)
-                    });
-                Some((s.core_hwnd, sx, bar_bottom, hit))
+                let hit = s.hit_at(mx as f32).map(|h| (h.kind, s.screen_rect(h)));
+                (s.core_hwnd, sx, bar_bottom, hit)
             });
             if let Some((ch, sx, sy, hit)) = info {
                 match hit {
@@ -2072,6 +1918,26 @@ mod tests {
         assert!(fg.red() < 0.2);
         assert!(shadow.is_some());
         assert!(shadow.unwrap().red() > 0.9);
+    }
+
+    #[test]
+    fn plain_fill_matches_drawing_a_full_bar_rectangle() {
+        let mut colors = vec![Color::from_rgba8(0, 0, 0, 1)];
+        colors.extend(["light", "dark"].map(|t| theme::current_palette(t).surface));
+        for color in colors {
+            let mut drawn = Pixmap::new(200, 33).unwrap();
+            fill_path(&mut drawn, &rounded_rect(0.0, 0.0, 200.0, 33.0, 0.0).unwrap(), color);
+            let mut filled = Pixmap::new(200, 33).unwrap();
+            filled.fill(color);
+            assert!(drawn == filled, "{color:?}");
+        }
+    }
+
+    #[test]
+    fn volume_step_keeps_the_three_icon_looks() {
+        for (vol, step) in [(0.0, 0.0), (0.01, 0.0), (0.02, 0.3), (0.45, 0.3), (0.46, 1.0), (1.0, 1.0)] {
+            assert_eq!(volume_step(vol), step, "{vol}");
+        }
     }
 
     #[test]

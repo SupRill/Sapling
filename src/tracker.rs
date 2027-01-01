@@ -19,7 +19,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -92,15 +94,11 @@ static FG_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static CORE_HWND: AtomicIsize = AtomicIsize::new(0);
 static OUR_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-static APPS_SNAPSHOT: OnceLock<Mutex<Vec<StoredAppGroup>>> = OnceLock::new();
+static APPS_SNAPSHOT: Mutex<Vec<StoredAppGroup>> = Mutex::new(Vec::new());
 static NAME_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 thread_local! {
     static HOOKS: RefCell<Vec<HWINEVENTHOOK>> = const { RefCell::new(Vec::new()) };
-}
-
-fn snapshot_lock() -> &'static Mutex<Vec<StoredAppGroup>> {
-    APPS_SNAPSHOT.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 fn name_cache_lock() -> &'static Mutex<HashMap<String, String>> {
@@ -147,35 +145,6 @@ pub fn is_primary_monitor_fullscreen() -> bool {
             return false;
         }
 
-        let cls = get_class_name(fg);
-        if matches!(
-            cls.as_str(),
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "Windows.UI.Core.CoreWindow"
-        ) {
-            return false;
-        }
-
-        if taskbar::is_start_or_search_foreground() {
-            return false;
-        }
-
-        let mut cloaked: u32 = 0;
-        if DwmGetWindowAttribute(
-            fg,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut core::ffi::c_void,
-            std::mem::size_of::<u32>() as u32,
-        )
-        .is_ok()
-            && cloaked != 0
-        {
-            return false;
-        }
-
         let mut win_rc = RECT::default();
         let got_dwm = DwmGetWindowAttribute(
             fg,
@@ -195,7 +164,11 @@ pub fn is_primary_monitor_fullscreen() -> bool {
             right: mon_left + mon_w,
             bottom: mon_top + mon_h,
         };
+        // Cheapest test first: these three open the process of the foreground window.
         rect_covers_monitor(win_rc, mon_rc)
+            && !is_shell_window(fg)
+            && !taskbar::is_start_or_search_foreground()
+            && !is_cloaked(fg)
     }
 }
 
@@ -213,11 +186,23 @@ pub fn schedule_fullscreen_sync(delay_ms: u32) {
     }
 }
 
+/// Runs the first state check and `rebuild` on their own thread: they load the shell and take
+/// hundreds of milliseconds. Join it before anything needs `snapshot`.
+pub fn start_first_rebuild() -> std::io::Result<std::thread::JoinHandle<()>> {
+    OUR_PID.store(unsafe { GetCurrentProcessId() }, Ordering::SeqCst);
+    std::thread::Builder::new().name("first-rebuild".into()).spawn(|| unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        update_fullscreen_state();
+        rebuild();
+        if com {
+            CoUninitialize();
+        }
+    })
+}
+
+/// `start_first_rebuild` must have run before this.
 pub fn install_hooks(core_hwnd: HWND) {
     CORE_HWND.store(core_hwnd.0 as isize, Ordering::SeqCst);
-    OUR_PID.store(unsafe { GetCurrentProcessId() }, Ordering::SeqCst);
-    update_fullscreen_state();
-    rebuild();
 
     let ranges = [
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
@@ -303,7 +288,7 @@ unsafe extern "system" fn win_event_proc(
 }
 
 pub fn snapshot() -> Vec<AppGroup> {
-    snapshot_lock()
+    APPS_SNAPSHOT
         .lock()
         .map(|g| {
             g.iter()
@@ -326,6 +311,13 @@ pub fn snapshot() -> Vec<AppGroup> {
         .unwrap_or_default()
 }
 
+fn group_key(aumid: Option<&str>, exe: &str) -> String {
+    match aumid {
+        Some(a) => format!("aumid:{}", a.to_ascii_lowercase()),
+        None => format!("exe:{}", exe.to_ascii_lowercase()),
+    }
+}
+
 pub fn rebuild() {
     let mut raw_windows: Vec<HWND> = Vec::new();
     unsafe {
@@ -346,10 +338,7 @@ pub fn rebuild() {
         if aumid.is_none() && exe.is_empty() {
             continue;
         }
-        let key = aumid
-            .as_ref()
-            .map(|a| format!("aumid:{}", a.to_ascii_lowercase()))
-            .unwrap_or_else(|| format!("exe:{}", exe.to_ascii_lowercase()));
+        let key = group_key(aumid.as_deref(), &exe);
 
         if let Some(&idx) = key_to_idx.get(&key) {
             groups[idx].windows.push(hwnd.0 as isize);
@@ -379,7 +368,7 @@ pub fn rebuild() {
         }
     }
 
-    if let Ok(mut guard) = snapshot_lock().lock() {
+    if let Ok(mut guard) = APPS_SNAPSHOT.lock() {
         *guard = groups;
     }
 }
@@ -412,10 +401,7 @@ pub fn foreground_app_name() -> String {
         if aumid.is_none() && exe.is_empty() {
             return "Explorer".to_string();
         }
-        let key = aumid
-            .as_ref()
-            .map(|a| format!("aumid:{}", a.to_ascii_lowercase()))
-            .unwrap_or_else(|| format!("exe:{}", exe.to_ascii_lowercase()));
+        let key = group_key(aumid.as_deref(), &exe);
         resolve_display_name(&key, aumid.as_deref(), &exe)
     }
 }
@@ -473,8 +459,12 @@ unsafe fn is_app_window(hwnd: HWND) -> bool {
         }
     }
 
+    !is_cloaked(hwnd) && GetWindowTextLengthW(hwnd) > 0 && !is_shell_window(hwnd)
+}
+
+unsafe fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked: u32 = 0;
-    if DwmGetWindowAttribute(
+    DwmGetWindowAttribute(
         hwnd,
         DWMWA_CLOAKED,
         &mut cloaked as *mut u32 as *mut core::ffi::c_void,
@@ -482,27 +472,18 @@ unsafe fn is_app_window(hwnd: HWND) -> bool {
     )
     .is_ok()
         && cloaked != 0
-    {
-        return false;
-    }
+}
 
-    if GetWindowTextLengthW(hwnd) <= 0 {
-        return false;
-    }
-
-    let cls = get_class_name(hwnd);
-    if matches!(
-        cls.as_str(),
+/// Desktop, taskbar and shell-hosted surfaces, which are not apps.
+unsafe fn is_shell_window(hwnd: HWND) -> bool {
+    matches!(
+        get_class_name(hwnd).as_str(),
         "Progman"
             | "WorkerW"
             | "Shell_TrayWnd"
             | "Shell_SecondaryTrayWnd"
             | "Windows.UI.Core.CoreWindow"
-    ) {
-        return false;
-    }
-
-    true
+    )
 }
 
 unsafe fn get_class_name(hwnd: HWND) -> String {

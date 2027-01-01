@@ -276,38 +276,20 @@ impl Spring {
         self.vel = 0.0;
     }
 
-    /// Critically-damped analytical spring step. Clamps `dt` to `0.0..=0.05`.
     fn step(&mut self, target: f32, omega: f32, dt: f32) -> bool {
-        const POS_EPS: f32 = 0.05;
-        const VEL_EPS: f32 = 0.25;
-        if dt <= 0.0 || !dt.is_finite() {
-            return (self.val - target).abs() > POS_EPS || self.vel.abs() > VEL_EPS;
-        }
-        let dt = dt.min(0.05);
-        let omega = omega.max(0.1);
-        let x = self.val - target;
-        let e = (-omega * dt).exp();
-        let tmp = (self.vel + omega * x) * dt;
-        self.val = target + (x + tmp) * e;
-        self.vel = (self.vel - omega * tmp) * e;
-        if !self.val.is_finite() || !self.vel.is_finite() {
-            self.snap(target);
-            return false;
-        }
-        if (self.val - target).abs() <= POS_EPS && self.vel.abs() <= VEL_EPS {
-            self.snap(target);
-            false
-        } else {
-            true
-        }
+        self.step_within(target, omega, dt, 0.05, 0.25)
     }
 
-    /// Critically-damped step suited for normalized `0.0..=1.0` springs.
+    /// Step with tolerances suited for normalized `0.0..=1.0` springs.
     fn step_unit(&mut self, target: f32, omega: f32, dt: f32) -> bool {
-        const POS_EPS: f32 = 0.004;
-        const VEL_EPS: f32 = 0.02;
+        self.step_within(target, omega, dt, 0.004, 0.02)
+    }
+
+    /// Critically-damped analytical spring step. Clamps `dt` to `0.0..=0.05`.
+    /// Returns `false` once it has settled on `target`.
+    fn step_within(&mut self, target: f32, omega: f32, dt: f32, pos_eps: f32, vel_eps: f32) -> bool {
         if dt <= 0.0 || !dt.is_finite() {
-            return (self.val - target).abs() > POS_EPS || self.vel.abs() > VEL_EPS;
+            return (self.val - target).abs() > pos_eps || self.vel.abs() > vel_eps;
         }
         let dt = dt.min(0.05);
         let omega = omega.max(0.1);
@@ -320,7 +302,7 @@ impl Spring {
             self.snap(target);
             return false;
         }
-        if (self.val - target).abs() <= POS_EPS && self.vel.abs() <= VEL_EPS {
+        if (self.val - target).abs() <= pos_eps && self.vel.abs() <= vel_eps {
             self.snap(target);
             false
         } else {
@@ -740,6 +722,9 @@ struct NotchState {
     // Reusable render buffer & static backdrop cache
     pixmap: Option<Pixmap>,
     bg_cache: Option<CachedBg>,
+    /// Last full render without the equalizer and progress row; only while a song plays expanded.
+    still_layer: Option<Vec<u8>>,
+    lyrics_line: Option<usize>,
 
     // State transition detection (skip initial snapshot)
     seen_initial_snapshot: bool,
@@ -756,6 +741,16 @@ struct NotchState {
 
 thread_local! {
     static NOTCH: RefCell<Option<NotchState>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the notch, or returns the default if it is missing or already borrowed.
+fn with_notch<R: Default>(f: impl FnOnce(&mut NotchState) -> R) -> R {
+    NOTCH.with(|c| {
+        c.try_borrow_mut()
+            .ok()
+            .and_then(|mut guard| guard.as_mut().map(f))
+            .unwrap_or_default()
+    })
 }
 
 // ============================================================================
@@ -788,17 +783,7 @@ fn format_duration_mmss(secs: f64) -> String {
     if !secs.is_finite() || secs <= 0.0 {
         return "0:00".to_string();
     }
-    let total = secs.floor() as u64;
-    if total >= 3600 {
-        let h = total / 3600;
-        let m = (total % 3600) / 60;
-        let s = total % 60;
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        let m = total / 60;
-        let s = total % 60;
-        format!("{m}:{s:02}")
-    }
+    notch_tools::format_hms(secs.floor() as u64)
 }
 
 fn format_remaining_mmss(position_secs: f64, duration_secs: f64) -> String {
@@ -928,12 +913,8 @@ fn tune_accent_for_surface(rgb: [u8; 3], is_dark: bool) -> Color {
 }
 
 fn with_alpha(c: Color, alpha: u8) -> Color {
-    Color::from_rgba8(
-        (c.red() * 255.0).round().clamp(0.0, 255.0) as u8,
-        (c.green() * 255.0).round().clamp(0.0, 255.0) as u8,
-        (c.blue() * 255.0).round().clamp(0.0, 255.0) as u8,
-        alpha,
-    )
+    let [r, g, b, _] = color_to_rgba8(c);
+    Color::from_rgba8(r, g, b, alpha)
 }
 
 fn ios_green() -> Color {
@@ -965,7 +946,6 @@ fn generate_demo_artwork() -> MediaArtwork {
         width: size,
         height: size,
         rgba: Arc::new(rgba),
-        accent_rgb: [10, 132, 255],
         gen: u64::MAX - 1,
     }
 }
@@ -1030,6 +1010,51 @@ pub fn build_rounded_art_pixmap(art: &MediaArtwork, size_px: u32, radius: f32) -
     Some(scaled)
 }
 
+/// Rebuilds `slot` when the artwork, size or radius changed.
+fn refresh_art(slot: &mut Option<CachedArt>, art: &MediaArtwork, size_px: u32, radius_px: i32) {
+    let fresh = slot
+        .as_ref()
+        .is_some_and(|c| c.gen == art.gen && c.size_px == size_px && c.radius_px == radius_px);
+    if !fresh {
+        *slot = build_rounded_art_pixmap(art, size_px, radius_px as f32).map(|pixmap| CachedArt {
+            gen: art.gen,
+            size_px,
+            radius_px,
+            pixmap,
+        });
+    }
+}
+
+/// Whether two snapshots look the same in the notch. The song position while playing is left out,
+/// since the equalizer frames repaint it anyway.
+fn looks_same(a: &SystemSnapshot, b: &SystemSnapshot) -> bool {
+    a.volume == b.volume
+        && a.muted == b.muted
+        && a.media_available == b.media_available
+        && a.media_title == b.media_title
+        && a.media_artist == b.media_artist
+        && a.media_album == b.media_album
+        && a.media_source == b.media_source
+        && a.media_source_exe == b.media_source_exe
+        && a.media_is_fallback == b.media_is_fallback
+        && a.media_art.as_ref().map(|m| m.gen) == b.media_art.as_ref().map(|m| m.gen)
+        && a.media_playing == b.media_playing
+        && (a.media_playing || a.media_position_secs == b.media_position_secs)
+        && a.media_duration_secs == b.media_duration_secs
+        && a.media_sessions == b.media_sessions
+        && a.media_selected_source == b.media_selected_source
+        && a.media_shuffle == b.media_shuffle
+}
+
+/// Items of the plugin's popover, or of its first tab.
+fn plugin_items(snap: &PluginSnapshot) -> &[PluginItem] {
+    match snap.payload.as_ref().and_then(|p| p.popover.as_ref()) {
+        Some(pop) if !pop.items.is_empty() => &pop.items,
+        Some(pop) if !pop.tabs.is_empty() => &pop.tabs[0].items,
+        _ => &[],
+    }
+}
+
 // ============================================================================
 // Public API
 // ============================================================================
@@ -1046,27 +1071,6 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
     let (mon_left, mon_top, mon_w, mon_h, scale) = primary_monitor_info();
     let palette = theme::current_palette(&cfg.theme);
     let snap = sysctrl::snapshot();
-
-    let initial_w = compact_width_dip(cfg) * scale;
-    let initial_h = if cfg.notch.idle_style == NotchIdleStyle::AutoHide {
-        AUTOHIDE_STRIP_H_DIP * scale
-    } else {
-        compact_height_dip(cfg) * scale
-    };
-    let initial_ear = match cfg.notch.idle_style {
-        NotchIdleStyle::Notch => 9.0 * scale,
-        NotchIdleStyle::Pill | NotchIdleStyle::AutoHide => 0.0,
-    };
-    let initial_br = match cfg.notch.idle_style {
-        NotchIdleStyle::Notch => 10.0 * scale,
-        NotchIdleStyle::Pill => (compact_height_dip(cfg) * 0.5) * scale,
-        NotchIdleStyle::AutoHide => 0.0,
-    };
-    let initial_op = if cfg.notch.idle_style == NotchIdleStyle::AutoHide {
-        0.0
-    } else {
-        1.0
-    };
 
     let mut st = NotchState {
         win,
@@ -1101,15 +1105,7 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
         prev_fg_hwnd: 0,
         last_lbutton_down: false,
         dragging: None,
-        lyrics_drawer_h_dip: if cfg.notch.lyrics_drawer_height > 0 {
-            (cfg.notch.lyrics_drawer_height as f32).clamp(
-                LYRICS_DRAWER_MIN_H_DIP,
-                ((mon_h as f32 / scale.max(1.0)) - EXPANDED_DECK_H_DIP - 80.0)
-                    .clamp(LYRICS_DRAWER_MIN_H_DIP, LYRICS_DRAWER_MAX_H_DIP),
-            )
-        } else {
-            LYRICS_DRAWER_MIN_H_DIP
-        },
+        lyrics_drawer_h_dip: LYRICS_DRAWER_MIN_H_DIP,
         resize_drag_offset_y: 0.0,
         mic_cache: notch_tools::cached_mic_state(),
         vitals_cache: notch_tools::sample_vitals(),
@@ -1136,15 +1132,16 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
         quick_timer: notch_tools::QuickTimer::new(),
         timer_quick_active: false,
         file_shelf: notch_tools::FileShelf::new(),
-        cur_w: Spring::new(initial_w),
-        cur_h: Spring::new(initial_h),
-        cur_ear: Spring::new(initial_ear),
-        cur_bottom_r: Spring::new(initial_br),
+        // These get their first values from `sync_targets_snap` before the notch is shown.
+        cur_w: Spring::new(0.0),
+        cur_h: Spring::new(0.0),
+        cur_ear: Spring::new(0.0),
+        cur_bottom_r: Spring::new(0.0),
         cur_expand_t: Spring::new(0.0),
         cur_hud_t: Spring::new(0.0),
         cur_toast_t: Spring::new(0.0),
         cur_shadow_a: Spring::new(0.0),
-        cur_opacity: Spring::new(initial_op),
+        cur_opacity: Spring::new(0.0),
         cur_hud_val: Spring::new(snap.volume.clamp(0.0, 1.0)),
         viz_bars: [0.18; 5],
         viz_phase: 0.0,
@@ -1154,6 +1151,8 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
         needs_render: false,
         pixmap: None,
         bg_cache: None,
+        still_layer: None,
+        lyrics_line: None,
         seen_initial_snapshot: false,
         last_battery_present: snap.battery_present,
         last_battery_charging: snap.battery_charging,
@@ -1164,6 +1163,7 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
         art_expanded: None,
     };
 
+    st.lyrics_drawer_h_dip = st.configured_lyrics_drawer_h_dip();
     let initial_vit = st.vitals_cache;
     st.push_vitals_history(initial_vit);
 
@@ -1199,13 +1199,7 @@ pub fn destroy() {
 
 pub fn apply_config(cfg: &Config, core_hwnd: HWND) {
     let mut should_anim = false;
-    NOTCH.with(|c| {
-        let Ok(mut guard) = c.try_borrow_mut() else {
-            return;
-        };
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+    with_notch(|st| {
         st.core_hwnd = core_hwnd;
         let was_enabled = st.cfg.notch.enabled;
         st.cfg = cfg.clone();
@@ -1234,12 +1228,7 @@ pub fn apply_config(cfg: &Config, core_hwnd: HWND) {
             st.kill_timer_expand();
         }
         if !matches!(st.dragging, Some((DragTarget::LyricsResize, _))) {
-            let max_h = st.max_lyrics_drawer_h_dip();
-            st.lyrics_drawer_h_dip = if st.cfg.notch.lyrics_drawer_height > 0 {
-                (st.cfg.notch.lyrics_drawer_height as f32).clamp(LYRICS_DRAWER_MIN_H_DIP, max_h)
-            } else {
-                LYRICS_DRAWER_MIN_H_DIP
-            };
+            st.lyrics_drawer_h_dip = st.configured_lyrics_drawer_h_dip();
         }
 
         if !st.fullscreen_lowered {
@@ -1267,25 +1256,11 @@ pub fn apply_config(cfg: &Config, core_hwnd: HWND) {
 }
 
 pub fn on_frame() -> bool {
-    NOTCH.with(|c| {
-        let Ok(mut guard) = c.try_borrow_mut() else {
-            return false;
-        };
-        let Some(st) = guard.as_mut() else {
-            return false;
-        };
-        st.step_frame()
-    })
+    with_notch(|st| st.step_frame())
 }
 
 pub fn on_async_update() {
-    NOTCH.with(|c| {
-        let Ok(mut guard) = c.try_borrow_mut() else {
-            return;
-        };
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+    with_notch(|st| {
         if !st.cfg.notch.enabled || st.fullscreen_lowered {
             return;
         }
@@ -1297,13 +1272,7 @@ pub fn on_async_update() {
 
 pub fn on_plugins_updated() {
     let mut should_anim = false;
-    NOTCH.with(|c| {
-        let Ok(mut guard) = c.try_borrow_mut() else {
-            return;
-        };
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+    with_notch(|st| {
         let show_plugins_tab = st.expanded && st.utility_tab == UtilityTab::Plugins;
         let has_pinned = !st.cfg.notch.pinned_plugin_id.is_empty();
         if !st.cfg.notch.enabled || st.fullscreen_lowered || (!show_plugins_tab && !has_pinned) {
@@ -1323,13 +1292,7 @@ pub fn on_plugins_updated() {
 
 pub fn on_sysctrl_updated() {
     let mut should_anim = false;
-    NOTCH.with(|c| {
-        let Ok(mut guard) = c.try_borrow_mut() else {
-            return;
-        };
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+    with_notch(|st| {
         let snap = sysctrl::snapshot();
         let had_initial = st.seen_initial_snapshot;
         let prev_playing = st.last_media_playing;
@@ -1337,6 +1300,7 @@ pub fn on_sysctrl_updated() {
         let prev_bat_chg = st.last_battery_charging;
         let prev_bright = st.last_brightness;
 
+        let same = looks_same(&st.snap, &snap);
         st.snap = snap.clone();
         st.seen_initial_snapshot = true;
         st.last_battery_present = snap.battery_present;
@@ -1392,7 +1356,8 @@ pub fn on_sysctrl_updated() {
             st.maybe_request_lyrics();
         }
 
-        if st.cfg.notch.enabled && !st.fullscreen_lowered {
+        // The HUD asked for its own frame above, if one was due.
+        if st.cfg.notch.enabled && !st.fullscreen_lowered && (!same || st.needs_render) {
             if snap.media_playing != prev_playing || st.expanded || st.hud_active || st.toast.active {
                 st.needs_render = true;
                 should_anim = true;
@@ -1408,13 +1373,7 @@ pub fn on_sysctrl_updated() {
 }
 
 pub fn on_theme_changed() {
-    NOTCH.with(|c| {
-        let Ok(mut guard) = c.try_borrow_mut() else {
-            return;
-        };
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+    with_notch(|st| {
         st.palette = theme::current_palette(&st.cfg.theme);
         st.bg_cache = None;
         if st.cfg.notch.enabled && !st.fullscreen_lowered {
@@ -1425,13 +1384,7 @@ pub fn on_theme_changed() {
 
 pub fn on_display_changed() {
     let mut should_anim = false;
-    NOTCH.with(|c| {
-        let Ok(mut guard) = c.try_borrow_mut() else {
-            return;
-        };
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+    with_notch(|st| {
         let (ml, mt, mw, mh, scale) = primary_monitor_info();
         st.mon_left = ml;
         st.mon_top = mt;
@@ -1455,13 +1408,7 @@ pub fn on_display_changed() {
 
 pub fn set_fullscreen_lowered(lowered: bool) {
     let mut should_anim = false;
-    NOTCH.with(|c| {
-        let Ok(mut guard) = c.try_borrow_mut() else {
-            return;
-        };
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+    with_notch(|st| {
         if st.fullscreen_lowered == lowered {
             return;
         }
@@ -1530,15 +1477,10 @@ pub fn contains_screen_point(sx: i32, sy: i32) -> bool {
 
 pub fn trigger_hud_volume(volume: f32, muted: bool) {
     let mut should_anim = false;
-    NOTCH.with(|c| {
-        let Ok(mut guard) = c.try_borrow_mut() else {
-            return;
-        };
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+    with_notch(|st| {
         st.snap.volume = volume.clamp(0.0, 1.0);
         st.snap.muted = muted;
+        st.needs_render = true;
         if !st.cfg.notch.enabled || !st.cfg.notch.show_hud || st.fullscreen_lowered {
             return;
         }
@@ -1550,61 +1492,9 @@ pub fn trigger_hud_volume(volume: f32, muted: bool) {
     }
 }
 
-#[allow(dead_code)]
-pub fn trigger_hud_brightness(pct: u8) {
-    let mut should_anim = false;
-    NOTCH.with(|c| {
-        let Ok(mut guard) = c.try_borrow_mut() else {
-            return;
-        };
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
-        let pct = pct.min(100);
-        st.snap.brightness = pct;
-        if !st.cfg.notch.enabled || !st.cfg.notch.show_hud || st.fullscreen_lowered {
-            return;
-        }
-        should_anim = st.start_hud(HudKind::Brightness { pct }, pct as f32 / 100.0);
-    });
-    if should_anim {
-        frameclock::set_animating(true);
-    }
-}
-
-#[allow(dead_code)]
-pub fn trigger_hud_battery(pct: u8, charging: bool) {
-    let mut should_anim = false;
-    NOTCH.with(|c| {
-        let Ok(mut guard) = c.try_borrow_mut() else {
-            return;
-        };
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
-        let pct = pct.min(100);
-        st.snap.battery_present = true;
-        st.snap.battery_pct = pct;
-        st.snap.battery_charging = charging;
-        if !st.cfg.notch.enabled || !st.cfg.notch.show_hud || st.fullscreen_lowered {
-            return;
-        }
-        should_anim = st.start_hud(HudKind::Battery { pct, charging }, pct as f32 / 100.0);
-    });
-    if should_anim {
-        frameclock::set_animating(true);
-    }
-}
-
 pub fn show_demo() {
     let mut should_anim = false;
-    NOTCH.with(|c| {
-        let Ok(mut guard) = c.try_borrow_mut() else {
-            return;
-        };
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+    with_notch(|st| {
         if !st.cfg.notch.enabled {
             return;
         }
@@ -1752,13 +1642,8 @@ impl NotchState {
         if let Some(rgb) = parse_hex_color(&self.cfg.notch.accent_color) {
             return tune_accent_for_surface(rgb, is_dark);
         }
-        let p = self.palette.accent;
-        let rgb = [
-            (p.red() * 255.0).round().clamp(0.0, 255.0) as u8,
-            (p.green() * 255.0).round().clamp(0.0, 255.0) as u8,
-            (p.blue() * 255.0).round().clamp(0.0, 255.0) as u8,
-        ];
-        tune_accent_for_surface(rgb, is_dark)
+        let [r, g, b, _] = color_to_rgba8(self.palette.accent);
+        tune_accent_for_surface([r, g, b], is_dark)
     }
 
     fn current_media_meta(&self) -> (&str, &str, &str, bool) {
@@ -1809,22 +1694,18 @@ impl NotchState {
         if !self.cfg.notch.show_lyrics {
             return;
         }
-        let (title, artist, dur) = if self.snap.is_song() {
-            (
-                self.snap.media_title.as_str(),
-                self.snap.media_artist.as_str(),
-                self.snap.media_duration_secs,
-            )
+        let (title, artist) = if self.snap.is_song() {
+            (self.snap.media_title.as_str(), self.snap.media_artist.as_str())
         } else if self.demo.active && !self.snap.media_available {
-            (self.demo.title, self.demo.artist, self.demo.duration_secs)
+            (self.demo.title, self.demo.artist)
         } else {
             // Only songs go to the lyrics site; an empty title also clears the last song's lyrics.
-            ("", "", 0.0)
+            ("", "")
         };
         let key = format!("{}|{}", title.trim(), artist.trim());
         if key != self.last_lyrics_track_key {
             self.last_lyrics_track_key = key;
-            notch_lyrics::request_for_track(title, artist, dur);
+            notch_lyrics::request_for_track(title, artist);
         }
     }
 
@@ -1840,6 +1721,15 @@ impl NotchState {
     fn max_lyrics_drawer_h_dip(&self) -> f32 {
         ((self.mon_h as f32 / self.scale.max(1.0)) - EXPANDED_DECK_H_DIP - 80.0)
             .clamp(LYRICS_DRAWER_MIN_H_DIP, LYRICS_DRAWER_MAX_H_DIP)
+    }
+
+    fn configured_lyrics_drawer_h_dip(&self) -> f32 {
+        if self.cfg.notch.lyrics_drawer_height > 0 {
+            (self.cfg.notch.lyrics_drawer_height as f32)
+                .clamp(LYRICS_DRAWER_MIN_H_DIP, self.max_lyrics_drawer_h_dip())
+        } else {
+            LYRICS_DRAWER_MIN_H_DIP
+        }
     }
 
     fn clamped_lyrics_drawer_h_dip(&self) -> f32 {
@@ -1860,6 +1750,16 @@ impl NotchState {
     fn target_geometry(&self) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32) {
         // Returns (w, h, ear, bottom_r, expand_t, hud_t, toast_t, shadow_a, opacity)
         let s = self.scale;
+        // (ear, bottom_r) while collapsed; a pill has no ears and fully round ends.
+        let shape = |ear_dip: f32, br_dip: f32, h_dip: f32| match self.cfg.notch.idle_style {
+            NotchIdleStyle::Pill => (0.0, (h_dip * 0.5) * s),
+            NotchIdleStyle::Notch | NotchIdleStyle::AutoHide => (ear_dip * s, br_dip * s),
+        };
+        let compact = |w_dip: f32| {
+            let h_dip = compact_height_dip(&self.cfg);
+            let (ear, br) = shape(9.0, 10.0, h_dip);
+            (w_dip * s, h_dip * s, ear, br, 0.0, 0.0, 0.0, 0.0, 1.0)
+        };
         if self.expanded {
             let h_dip = EXPANDED_DECK_H_DIP + self.active_drawer_height_dip();
             let (ear, br) = match self.cfg.notch.idle_style {
@@ -1868,55 +1768,20 @@ impl NotchState {
             };
             (EXPANDED_DECK_W_DIP * s, h_dip * s, ear, br, 1.0, 0.0, 0.0, 1.0, 1.0)
         } else if self.toast.active {
-            let w_dip = self.current_toast_width_dip();
-            let ear = match self.cfg.notch.idle_style {
-                NotchIdleStyle::Notch | NotchIdleStyle::AutoHide => 10.0 * s,
-                NotchIdleStyle::Pill => 0.0,
-            };
-            let br = match self.cfg.notch.idle_style {
-                NotchIdleStyle::Pill => (TOAST_H_DIP * 0.5) * s,
-                NotchIdleStyle::Notch | NotchIdleStyle::AutoHide => 14.0 * s,
-            };
-            (w_dip * s, TOAST_H_DIP * s, ear, br, 0.0, 0.0, 1.0, 0.28, 1.0)
+            let (ear, br) = shape(10.0, 14.0, TOAST_H_DIP);
+            (self.current_toast_width_dip() * s, TOAST_H_DIP * s, ear, br, 0.0, 0.0, 1.0, 0.28, 1.0)
         } else if self.hud_active && self.cfg.notch.show_hud {
-            let ear = match self.cfg.notch.idle_style {
-                NotchIdleStyle::Notch | NotchIdleStyle::AutoHide => 10.0 * s,
-                NotchIdleStyle::Pill => 0.0,
-            };
-            let br = match self.cfg.notch.idle_style {
-                NotchIdleStyle::Pill => (HUD_H_DIP * 0.5) * s,
-                NotchIdleStyle::Notch | NotchIdleStyle::AutoHide => 14.0 * s,
-            };
+            let (ear, br) = shape(10.0, 14.0, HUD_H_DIP);
             (HUD_W_DIP * s, HUD_H_DIP * s, ear, br, 0.0, 1.0, 0.0, 0.28, 1.0)
         } else if self.active_call.is_some() || self.quick_timer.is_running() {
-            let w = compact_width_dip(&self.cfg).max(248.0) * s;
-            let h = compact_height_dip(&self.cfg) * s;
-            let ear = match self.cfg.notch.idle_style {
-                NotchIdleStyle::Notch | NotchIdleStyle::AutoHide => 9.0 * s,
-                NotchIdleStyle::Pill => 0.0,
-            };
-            let br = match self.cfg.notch.idle_style {
-                NotchIdleStyle::Pill => (compact_height_dip(&self.cfg) * 0.5) * s,
-                NotchIdleStyle::Notch | NotchIdleStyle::AutoHide => 10.0 * s,
-            };
-            (w, h, ear, br, 0.0, 0.0, 0.0, 0.0, 1.0)
+            compact(compact_width_dip(&self.cfg).max(248.0))
         } else if self.show_compact_media() {
             let min_w = if self.show_compact_status_dots() {
                 268.0
             } else {
                 244.0
             };
-            let w = compact_width_dip(&self.cfg).max(min_w) * s;
-            let h = compact_height_dip(&self.cfg) * s;
-            let ear = match self.cfg.notch.idle_style {
-                NotchIdleStyle::Notch | NotchIdleStyle::AutoHide => 9.0 * s,
-                NotchIdleStyle::Pill => 0.0,
-            };
-            let br = match self.cfg.notch.idle_style {
-                NotchIdleStyle::Pill => (compact_height_dip(&self.cfg) * 0.5) * s,
-                NotchIdleStyle::Notch | NotchIdleStyle::AutoHide => 10.0 * s,
-            };
-            (w, h, ear, br, 0.0, 0.0, 0.0, 0.0, 1.0)
+            compact(compact_width_dip(&self.cfg).max(min_w))
         } else if self.cfg.notch.idle_style == NotchIdleStyle::AutoHide
             && !self.hovered_strip
             && !self.show_compact_status_dots()
@@ -1932,22 +1797,10 @@ impl NotchState {
                 0.0,
                 0.0,
             )
+        } else if self.has_pinned_plugin_idle() {
+            compact(compact_width_dip(&self.cfg).clamp(188.0, 248.0))
         } else {
-            let w = if self.has_pinned_plugin_idle() {
-                compact_width_dip(&self.cfg).clamp(188.0, 248.0) * s
-            } else {
-                compact_width_dip(&self.cfg) * s
-            };
-            let h = compact_height_dip(&self.cfg) * s;
-            let ear = match self.cfg.notch.idle_style {
-                NotchIdleStyle::Notch | NotchIdleStyle::AutoHide => 9.0 * s,
-                NotchIdleStyle::Pill => 0.0,
-            };
-            let br = match self.cfg.notch.idle_style {
-                NotchIdleStyle::Pill => (compact_height_dip(&self.cfg) * 0.5) * s,
-                NotchIdleStyle::Notch | NotchIdleStyle::AutoHide => 10.0 * s,
-            };
-            (w, h, ear, br, 0.0, 0.0, 0.0, 0.0, 1.0)
+            compact(compact_width_dip(&self.cfg))
         }
     }
 
@@ -1974,15 +1827,11 @@ impl NotchState {
         if self.expanded && self.has_media() && self.is_media_playing() {
             return true;
         }
-        if !self.expanded && self.cfg.notch.show_media && self.has_media() && self.is_media_playing() {
-            if self.cfg.notch.idle_style != NotchIdleStyle::AutoHide
+        !self.expanded
+            && self.show_compact_media()
+            && (self.cfg.notch.idle_style != NotchIdleStyle::AutoHide
                 || self.hovered_strip
-                || self.cur_opacity.val > 0.02
-            {
-                return true;
-            }
-        }
-        false
+                || self.cur_opacity.val > 0.02)
     }
 
     fn is_moving_or_active(&self) -> bool {
@@ -2006,7 +1855,13 @@ impl NotchState {
             || (self.cur_opacity.val - top).abs() > 0.004
     }
 
+    fn request_frame(&mut self) {
+        self.needs_render = true;
+        frameclock::set_animating(true);
+    }
+
     fn start_hud(&mut self, kind: HudKind, target_val: f32) -> bool {
+        self.needs_render = true;
         if self.expanded {
             self.hud_kind = kind;
             self.cur_hud_val.snap(target_val.clamp(0.0, 1.0));
@@ -2045,8 +1900,7 @@ impl NotchState {
             self.show_no_activate();
         }
         self.ensure_above_menubar_inner();
-        self.needs_render = true;
-        frameclock::set_animating(true);
+        self.request_frame();
         true
     }
 
@@ -2083,8 +1937,7 @@ impl NotchState {
         if self.bottom_drawer == BottomDrawer::Lyrics {
             self.maybe_request_lyrics();
         }
-        self.needs_render = true;
-        frameclock::set_animating(true);
+        self.request_frame();
     }
 
     fn collapse_animated(&mut self) {
@@ -2100,8 +1953,7 @@ impl NotchState {
         self.kill_timer_leave();
         self.kill_timer_outside();
         self.kill_timer_vitals();
-        self.needs_render = true;
-        frameclock::set_animating(true);
+        self.request_frame();
     }
 
     fn collapse_immediate(&mut self) {
@@ -2134,8 +1986,7 @@ impl NotchState {
                         self.post_reload_config();
                     }
                 }
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
         }
     }
@@ -2166,6 +2017,7 @@ impl NotchState {
         self.visible = false;
         self.pixmap = None;
         self.bg_cache = None;
+        self.still_layer = None;
         self.win.release_surface();
     }
 
@@ -2364,39 +2216,11 @@ impl NotchState {
         };
         let compact_px = (18.0 * self.scale).round().max(12.0) as u32;
         let compact_r = (5.0 * self.scale).round() as i32;
-        if self
-            .art_compact
-            .as_ref()
-            .map(|c| c.gen != art.gen || c.size_px != compact_px || c.radius_px != compact_r)
-            .unwrap_or(true)
-        {
-            self.art_compact = build_rounded_art_pixmap(&art, compact_px, compact_r as f32).map(
-                |pixmap| CachedArt {
-                    gen: art.gen,
-                    size_px: compact_px,
-                    radius_px: compact_r,
-                    pixmap,
-                },
-            );
-        }
+        refresh_art(&mut self.art_compact, &art, compact_px, compact_r);
 
         let expanded_px = (48.0 * self.scale).round().max(32.0) as u32;
         let expanded_r = (10.0 * self.scale).round() as i32;
-        if self
-            .art_expanded
-            .as_ref()
-            .map(|c| c.gen != art.gen || c.size_px != expanded_px || c.radius_px != expanded_r)
-            .unwrap_or(true)
-        {
-            self.art_expanded = build_rounded_art_pixmap(&art, expanded_px, expanded_r as f32).map(
-                |pixmap| CachedArt {
-                    gen: art.gen,
-                    size_px: expanded_px,
-                    radius_px: expanded_r,
-                    pixmap,
-                },
-            );
-        }
+        refresh_art(&mut self.art_expanded, &art, expanded_px, expanded_r);
     }
 
     fn hud_target_value(&self) -> f32 {
@@ -2526,6 +2350,7 @@ impl NotchState {
 
         if self.hud_active {
             let htarget = self.hud_target_value();
+            dirty |= self.cur_hud_val.val != htarget;
             moving |= self.cur_hud_val.step_unit(htarget, 26.0 * k, dt);
         }
 
@@ -2538,6 +2363,7 @@ impl NotchState {
                 || self.hovered_strip
                 || self.expanded
                 || self.cur_opacity.val > 0.02);
+        let mut live_due = false;
         if viz_active {
             let viz_due = self
                 .last_viz_step
@@ -2553,20 +2379,22 @@ impl NotchState {
                 }
                 self.step_visualizer(viz_dt);
                 self.last_viz_step = Some(now_inst);
-                dirty = true;
+                live_due = true;
             }
         } else {
             self.last_viz_step = None;
         }
 
-        dirty |= springs_active || self.hud_active || self.toast.active;
-        if dirty {
+        dirty |= springs_active;
+        if dirty || (live_due && !self.render_live_only()) {
             self.render(springs_active);
         }
-        let keep = moving || self.hud_active || self.toast.active || viz_active || self.needs_render;
+        // A still HUD or toast needs no frames: its timer asks for one when it is time to close.
+        let keep = moving || viz_active || self.needs_render;
         if !keep {
             self.last_frame = None;
             self.pixmap = None;
+            self.still_layer = None;
             let auto_hidden_idle = self.cfg.notch.idle_style == NotchIdleStyle::AutoHide
                 && !self.expanded
                 && !self.hovered_strip
@@ -2579,9 +2407,9 @@ impl NotchState {
         keep
     }
 
-    fn compute_window_size(&self, target_w: f32, target_h: f32) -> (i32, i32) {
-        let s = self.scale.max(1.0);
-        let auto_hidden = self.cfg.notch.idle_style == NotchIdleStyle::AutoHide
+    /// Whether AutoHide has settled down to its invisible sensor strip.
+    fn is_auto_hidden(&self) -> bool {
+        self.cfg.notch.idle_style == NotchIdleStyle::AutoHide
             && !self.hovered_strip
             && !self.expanded
             && !self.hud_active
@@ -2589,9 +2417,12 @@ impl NotchState {
             && !self.show_compact_media()
             && !self.show_compact_status_dots()
             && self.cur_opacity.val <= 0.02
-            && self.cur_h.val <= AUTOHIDE_STRIP_H_DIP * s + 0.5;
+            && self.cur_h.val <= AUTOHIDE_STRIP_H_DIP * self.scale + 0.5
+    }
 
-        if auto_hidden {
+    fn compute_window_size(&self, target_w: f32, target_h: f32) -> (i32, i32) {
+        let s = self.scale.max(1.0);
+        if self.is_auto_hidden() {
             let w = (compact_width_dip(&self.cfg) * s).ceil().max(40.0) as i32;
             let h = (AUTOHIDE_STRIP_H_DIP * s).ceil().max(3.0) as i32;
             return (w, h);
@@ -2633,11 +2464,14 @@ impl NotchState {
         animating_geometry: bool,
     ) {
         let s = self.scale;
-        let body_path = if cur_ear > 0.25 {
-            notch_shape(notch_x, notch_y, cur_w, cur_h, cur_ear, cur_br)
-        } else {
-            rounded_rect(notch_x, notch_y, cur_w, cur_h, cur_br)
+        let shape = |x: f32, y: f32, w: f32, h: f32, ear: f32, br: f32| {
+            if cur_ear > 0.25 {
+                notch_shape(x, y, w, h, ear, br)
+            } else {
+                rounded_rect(x, y, w, h, br)
+            }
         };
+        let body_path = shape(notch_x, notch_y, cur_w, cur_h, cur_ear, cur_br);
 
         // 1. Drop shadow: 1 lightweight pass while morphing, 3 soft layers when settled.
         if shadow_a > 0.01 {
@@ -2660,24 +2494,14 @@ impl NotchState {
                 if a == 0 {
                     continue;
                 }
-                let sh_path = if cur_ear > 0.25 {
-                    notch_shape(
-                        notch_x + ox * s - sp * 0.4,
-                        notch_y + oy * s,
-                        cur_w + sp * 0.8,
-                        cur_h + sp * 0.45,
-                        cur_ear + sp * 0.15,
-                        cur_br + sp * 0.4,
-                    )
-                } else {
-                    rounded_rect(
-                        notch_x + ox * s - sp * 0.4,
-                        notch_y + oy * s,
-                        cur_w + sp * 0.8,
-                        cur_h + sp * 0.45,
-                        cur_br + sp * 0.4,
-                    )
-                };
+                let sh_path = shape(
+                    notch_x + ox * s - sp * 0.4,
+                    notch_y + oy * s,
+                    cur_w + sp * 0.8,
+                    cur_h + sp * 0.45,
+                    cur_ear + sp * 0.15,
+                    cur_br + sp * 0.4,
+                );
                 if let Some(p) = sh_path {
                     fill_path(pm, &p, Color::from_rgba8(0, 0, 0, a));
                 }
@@ -2702,24 +2526,14 @@ impl NotchState {
 
             if let Some(inner_rim) = colors.inner_rim {
                 let inset = 1.0 * s;
-                let inner_p = if cur_ear > 0.25 {
-                    notch_shape(
-                        notch_x + inset,
-                        notch_y + inset,
-                        (cur_w - 2.0 * inset).max(1.0),
-                        (cur_h - 2.0 * inset).max(1.0),
-                        (cur_ear - inset).max(0.0),
-                        (cur_br - inset).max(0.0),
-                    )
-                } else {
-                    rounded_rect(
-                        notch_x + inset,
-                        notch_y + inset,
-                        (cur_w - 2.0 * inset).max(1.0),
-                        (cur_h - 2.0 * inset).max(1.0),
-                        (cur_br - inset).max(0.0),
-                    )
-                };
+                let inner_p = shape(
+                    notch_x + inset,
+                    notch_y + inset,
+                    (cur_w - 2.0 * inset).max(1.0),
+                    (cur_h - 2.0 * inset).max(1.0),
+                    (cur_ear - inset).max(0.0),
+                    (cur_br - inset).max(0.0),
+                );
                 if let Some(ip) = inner_p {
                     stroke_path(pm, &ip, inner_rim, 0.9 * s);
                 }
@@ -2758,9 +2572,11 @@ impl NotchState {
                             tiny_skia::SpreadMode::Pad,
                             Transform::identity(),
                         ) {
-                            let mut paint = tiny_skia::Paint::default();
-                            paint.shader = sh;
-                            paint.anti_alias = true;
+                            let paint = Paint {
+                                shader: sh,
+                                anti_alias: true,
+                                ..Default::default()
+                            };
                             pm.fill_path(
                                 &glow_path,
                                 &paint,
@@ -2812,16 +2628,7 @@ impl NotchState {
         self.hits.clear();
 
         // AutoHide collapsed sensor strip.
-        let auto_hidden = self.cfg.notch.idle_style == NotchIdleStyle::AutoHide
-            && !self.hovered_strip
-            && !self.expanded
-            && !self.hud_active
-            && !self.toast.active
-            && !self.show_compact_media()
-            && !self.show_compact_status_dots()
-            && self.cur_opacity.val <= 0.02
-            && self.cur_h.val <= AUTOHIDE_STRIP_H_DIP * s + 0.5;
-        if auto_hidden {
+        if self.is_auto_hidden() {
             pm.fill(Color::from_rgba8(0, 0, 0, 1));
             self.notch_rect_local = [0.0, 0.0, win_w as f32, win_h as f32];
             self.win.present(win_x, win_y, &pm);
@@ -2855,51 +2662,26 @@ impl NotchState {
             && self.bottom_drawer != BottomDrawer::None
             && cur_h > EXPANDED_DECK_H_DIP * s + 28.0 * s;
 
-        if !animating_geometry {
-            let key = BgCacheKey {
-                win_w: win_w as u32,
-                win_h: win_h as u32,
-                notch_x_q: (notch_x * 4.0).round() as i32,
-                notch_y_q: (notch_y * 4.0).round() as i32,
-                cur_w_q: (cur_w * 4.0).round() as i32,
-                cur_h_q: (cur_h * 4.0).round() as i32,
-                ear_q: (cur_ear * 4.0).round() as i32,
-                br_q: (cur_br * 4.0).round() as i32,
-                shadow_a_u8: (shadow_a * 255.0).round() as u8,
-                opacity_u8: (opacity * 255.0).round() as u8,
-                expand_t_u8: (expand_t * 255.0).round() as u8,
-                is_dark: colors.is_dark,
-                show_art_glow: self.active_call.is_none() && self.has_media(),
-                accent_rgba: color_to_rgba8(accent),
-                show_split_cards,
-                show_drawer_card,
-            };
-            if self.bg_cache.as_ref().is_some_and(|c| c.key == key) {
-                pm.data_mut()
-                    .copy_from_slice(&self.bg_cache.as_ref().unwrap().data);
-            } else {
-                self.draw_backdrop(
-                    &mut pm,
-                    notch_x,
-                    notch_y,
-                    cur_w,
-                    cur_h,
-                    cur_ear,
-                    cur_br,
-                    expand_t,
-                    shadow_a,
-                    opacity,
-                    accent,
-                    &colors,
-                    show_split_cards,
-                    show_drawer_card,
-                    false,
-                );
-                self.bg_cache = Some(CachedBg {
-                    key,
-                    data: pm.data().to_vec(),
-                });
-            }
+        let key = (!animating_geometry).then(|| BgCacheKey {
+            win_w: win_w as u32,
+            win_h: win_h as u32,
+            notch_x_q: (notch_x * 4.0).round() as i32,
+            notch_y_q: (notch_y * 4.0).round() as i32,
+            cur_w_q: (cur_w * 4.0).round() as i32,
+            cur_h_q: (cur_h * 4.0).round() as i32,
+            ear_q: (cur_ear * 4.0).round() as i32,
+            br_q: (cur_br * 4.0).round() as i32,
+            shadow_a_u8: (shadow_a * 255.0).round() as u8,
+            opacity_u8: (opacity * 255.0).round() as u8,
+            expand_t_u8: (expand_t * 255.0).round() as u8,
+            is_dark: colors.is_dark,
+            show_art_glow: self.active_call.is_none() && self.has_media(),
+            accent_rgba: color_to_rgba8(accent),
+            show_split_cards,
+            show_drawer_card,
+        });
+        if let Some(cached) = self.bg_cache.as_ref().filter(|c| Some(&c.key) == key.as_ref()) {
+            pm.data_mut().copy_from_slice(&cached.data);
         } else {
             self.draw_backdrop(
                 &mut pm,
@@ -2916,11 +2698,17 @@ impl NotchState {
                 &colors,
                 show_split_cards,
                 show_drawer_card,
-                true,
+                animating_geometry,
             );
+            if let Some(key) = key {
+                self.bg_cache = Some(CachedBg {
+                    key,
+                    data: pm.data().to_vec(),
+                });
+            }
         }
 
-        // 3. Content layers.
+        // Content layers.
         if show_split_cards {
             let content_a = ((expand_t - 0.35) / 0.65).clamp(0.0, 1.0) * opacity;
             let content_c = IslandColors::from_palette(&self.palette, accent, content_a);
@@ -2953,8 +2741,47 @@ impl NotchState {
             self.render_compact_status(&mut pm, notch_x, notch_y, cur_w, cur_h, cur_ear, fade, &content_c);
         }
 
+        if show_split_cards && self.active_call.is_none() && self.has_media() {
+            self.still_layer = (!animating_geometry && self.is_media_playing()).then(|| pm.data().to_vec());
+            self.draw_media_live(&mut pm);
+        } else {
+            self.still_layer = None;
+        }
+
         self.win.present(win_x, win_y, &pm);
         self.pixmap = Some(pm);
+    }
+
+    fn draw_media_live(&self, pm: &mut Pixmap) {
+        let [nx, ny, nw, nh] = self.notch_rect_local;
+        let opacity = self.cur_opacity.val.clamp(0.0, 1.0);
+        let alpha = ((self.cur_expand_t.val.clamp(0.0, 1.0) - 0.35) / 0.65).clamp(0.0, 1.0) * opacity;
+        if alpha <= 0.02 {
+            return;
+        }
+        let colors = IslandColors::from_palette(&self.palette, self.resolved_accent(), alpha);
+        let lay = compute_split_deck_layout(nx, ny, nw, nh, self.cur_ear.val.max(0.0), self.scale);
+        self.render_media_live(pm, &lay, alpha, &colors);
+    }
+
+    /// Repaints only the moving parts over the last full render. False when a full render is needed.
+    fn render_live_only(&mut self) -> bool {
+        if self.bottom_drawer == BottomDrawer::Lyrics
+            && notch_lyrics::active_line_now(self.current_media_position().0) != self.lyrics_line
+        {
+            return false;
+        }
+        let Some(still) = self.still_layer.as_ref() else {
+            return false;
+        };
+        let Some(mut pm) = self.pixmap.take().filter(|pm| pm.data().len() == still.len()) else {
+            return false;
+        };
+        pm.data_mut().copy_from_slice(still);
+        self.draw_media_live(&mut pm);
+        self.win.present(self.win_x, self.win_y, &pm);
+        self.pixmap = Some(pm);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2984,20 +2811,7 @@ impl NotchState {
             let ico_sz = (17.0 * s).min(nh - 7.0 * s).max(12.0 * s);
             let mut tx = inner_x + pad_x;
             if let Some(ico) = get_exe_icon_opt(&call.exe_path) {
-                let paint = PixmapPaint {
-                    opacity: alpha,
-                    quality: FilterQuality::Bilinear,
-                    ..Default::default()
-                };
-                let sc = ico_sz / ico.width().max(1) as f32;
-                pm.draw_pixmap(
-                    0,
-                    0,
-                    ico.as_ref(),
-                    &paint,
-                    Transform::from_scale(sc, sc).post_translate(tx, cy - ico_sz * 0.5),
-                    None,
-                );
+                draw_scaled(pm, &ico, tx, cy - ico_sz * 0.5, ico_sz, alpha);
                 tx += ico_sz + 7.0 * s;
             } else {
                 let dot_c = ios_green_a(alpha);
@@ -3015,11 +2829,8 @@ impl NotchState {
 
             let mut max_name_r = dur_x - 8.0 * s;
             if mic_muted {
-                let red = Color::from_rgba8(235, 72, 72, (235.0 * alpha) as u8);
                 let dot_cx = dur_x - 9.0 * s;
-                if let Some(d) = circle(dot_cx, cy, 3.0 * s) {
-                    fill_path(pm, &d, red);
-                }
+                draw_mic_muted_dot(pm, dot_cx, cy, false, alpha, s);
                 max_name_r = dot_cx - 7.0 * s;
             }
             let name_fit = fit_ellipsis(call.app_name, px, FontKind::Bold, (max_name_r - tx).max(32.0 * s));
@@ -3039,11 +2850,8 @@ impl NotchState {
 
             let mut max_lbl_r = dur_x - 8.0 * s;
             if mic_muted {
-                let red = Color::from_rgba8(235, 72, 72, (235.0 * alpha) as u8);
                 let dot_cx = dur_x - 9.0 * s;
-                if let Some(d) = circle(dot_cx, cy, 3.0 * s) {
-                    fill_path(pm, &d, red);
-                }
+                draw_mic_muted_dot(pm, dot_cx, cy, false, alpha, s);
                 max_lbl_r = dot_cx - 7.0 * s;
             }
             let lbl_fit = fit_ellipsis("Timer", px, FontKind::Bold, (max_lbl_r - lbl_x).max(28.0 * s));
@@ -3055,60 +2863,20 @@ impl NotchState {
             let art_x = inner_x + pad_x;
             let art_y = cy - art_sz * 0.5;
             if let Some(ref cached) = self.art_compact {
-                let paint = PixmapPaint {
-                    opacity: alpha,
-                    quality: FilterQuality::Bilinear,
-                    ..Default::default()
-                };
-                let sc = art_sz / cached.pixmap.width() as f32;
-                pm.draw_pixmap(
-                    0,
-                    0,
-                    cached.pixmap.as_ref(),
-                    &paint,
-                    Transform::from_scale(sc, sc).post_translate(art_x, art_y),
-                    None,
-                );
-            } else if !self.snap.media_source_exe.is_empty() {
-                if let Some(ico) = get_exe_icon_opt(&self.snap.media_source_exe) {
-                    let paint = PixmapPaint {
-                        opacity: alpha,
-                        quality: FilterQuality::Bilinear,
-                        ..Default::default()
-                    };
-                    let sc = art_sz / ico.width().max(1) as f32;
-                    pm.draw_pixmap(
-                        0,
-                        0,
-                        ico.as_ref(),
-                        &paint,
-                        Transform::from_scale(sc, sc).post_translate(art_x, art_y),
-                        None,
-                    );
-                } else {
-                    if let Some(bg) = rounded_rect(art_x, art_y, art_sz, art_sz, 5.0 * s) {
-                        fill_path(pm, &bg, with_alpha(colors.accent, (52.0 * alpha) as u8));
-                    }
-                    draw_music_note_icon(pm, art_x + art_sz * 0.5, cy, art_sz * 0.52, colors.accent, s);
-                }
+                draw_scaled(pm, &cached.pixmap, art_x, art_y, art_sz, alpha);
+            } else if let Some(ico) = get_exe_icon_opt(&self.snap.media_source_exe) {
+                draw_scaled(pm, &ico, art_x, art_y, art_sz, alpha);
             } else {
                 if let Some(bg) = rounded_rect(art_x, art_y, art_sz, art_sz, 5.0 * s) {
                     fill_path(pm, &bg, with_alpha(colors.accent, (52.0 * alpha) as u8));
                 }
-                draw_music_note_icon(
-                    pm,
-                    art_x + art_sz * 0.5,
-                    cy,
-                    art_sz * 0.52,
-                    colors.accent,
-                    s,
-                );
+                draw_music_note_icon(pm, art_x + art_sz * 0.5, cy, art_sz * 0.52, colors.accent, s);
             }
 
             let viz_w = 24.0 * s;
             let viz_x = inner_x + inner_w - pad_x - viz_w;
             let viz_h = (13.0 * s).min(nh - 8.0 * s).max(8.0 * s);
-            draw_visualizer_bars(
+            draw_visualizer_bars_n(
                 pm,
                 viz_x,
                 cy - viz_h * 0.5,
@@ -3120,38 +2888,20 @@ impl NotchState {
             );
 
             // Tiny unobtrusive status indicator dot left of visualizer (zero overlap).
-            let dot_cx = viz_x - 10.0 * s;
-            let dot_r = 3.0 * s;
             if mic_muted {
-                let c = Color::from_rgba8(235, 72, 72, (235.0 * alpha) as u8);
-                if let Some(d) = circle(dot_cx, cy, dot_r) {
-                    fill_path(pm, &d, c);
-                }
+                draw_mic_muted_dot(pm, viz_x - 10.0 * s, cy, false, alpha, s);
             }
         } else if let Some((snap, bar)) = self.pinned_plugin_bar() {
-            let dir = snap.dir.clone();
-            let icon = bar.icon.clone();
-            let template = bar.template_icon;
-            let text = bar.text.clone();
-
             let right_reserve = if mic_muted {
-                let dot_cx = inner_x + inner_w - pad_x - 3.5 * s;
-                let dot_r = 3.2 * s;
-                let c = Color::from_rgba8(235, 72, 72, (235.0 * alpha) as u8);
-                if let Some(glow) = circle(dot_cx, cy, dot_r + 1.8 * s) {
-                    fill_path(pm, &glow, with_alpha(c, (48.0 * alpha) as u8));
-                }
-                if let Some(d) = circle(dot_cx, cy, dot_r) {
-                    fill_path(pm, &d, c);
-                }
+                draw_mic_muted_dot(pm, inner_x + inner_w - pad_x - 3.5 * s, cy, true, alpha, s);
                 14.0 * s
             } else {
                 0.0
             };
 
             let avail_w = (inner_w - 2.0 * pad_x - right_reserve).max(24.0 * s);
-            let icon_name = icon.as_deref().map(str::trim).filter(|v| !v.is_empty());
-            let raw_text = text.as_deref().map(str::trim).filter(|v| !v.is_empty());
+            let icon_name = bar.icon.as_deref().map(str::trim).filter(|v| !v.is_empty());
+            let raw_text = bar.text.as_deref().map(str::trim).filter(|v| !v.is_empty());
             let ico_sz = (14.0 * s).min(nh - 8.0 * s).max(10.0 * s);
             let gap = 6.0 * s;
             let px = 10.0 * s;
@@ -3176,8 +2926,8 @@ impl NotchState {
                 plugins::draw_plugin_icon(
                     pm,
                     iname,
-                    &dir,
-                    template,
+                    &snap.dir,
+                    bar.template_icon,
                     cx_left,
                     cy - ico_sz * 0.5,
                     ico_sz,
@@ -3191,15 +2941,7 @@ impl NotchState {
             }
         } else if mic_muted {
             // Compact idle notch: tiny muted mic indicator dot near the right edge.
-            let dot_cx = inner_x + inner_w - pad_x - 3.5 * s;
-            let dot_r = 3.2 * s;
-            let c = Color::from_rgba8(235, 72, 72, (235.0 * alpha) as u8);
-            if let Some(glow) = circle(dot_cx, cy, dot_r + 1.8 * s) {
-                fill_path(pm, &glow, with_alpha(c, (48.0 * alpha) as u8));
-            }
-            if let Some(d) = circle(dot_cx, cy, dot_r) {
-                fill_path(pm, &d, c);
-            }
+            draw_mic_muted_dot(pm, inner_x + inner_w - pad_x - 3.5 * s, cy, true, alpha, s);
         }
     }
 
@@ -3225,25 +2967,10 @@ impl NotchState {
         let cy = ny + nh * 0.5;
         let mut text_x = inner_x + pad_x;
 
-        if !self.toast.source_exe.is_empty() {
+        if let Some(ico) = get_exe_icon_opt(&self.toast.source_exe) {
             let ico_sz = (18.0 * s).round();
-            if let Some(ico) = get_exe_icon_opt(&self.toast.source_exe) {
-                let paint = PixmapPaint {
-                    opacity: alpha,
-                    quality: FilterQuality::Bilinear,
-                    ..Default::default()
-                };
-                let sc = ico_sz / ico.width().max(1) as f32;
-                pm.draw_pixmap(
-                    0,
-                    0,
-                    ico.as_ref(),
-                    &paint,
-                    Transform::from_scale(sc, sc).post_translate(text_x, cy - ico_sz * 0.5),
-                    None,
-                );
-                text_x += ico_sz + 8.0 * s;
-            }
+            draw_scaled(pm, &ico, text_x, cy - ico_sz * 0.5, ico_sz, alpha);
+            text_x += ico_sz + 8.0 * s;
         }
 
         let px = 11.5 * s;
@@ -3330,15 +3057,8 @@ impl NotchState {
         let bar_w = (bar_x1 - bar_x0).max(28.0 * s);
         let bar_h = 4.5 * s;
         let bar_y = cy - bar_h * 0.5;
-        if let Some(track) = rounded_rect(bar_x0, bar_y, bar_w, bar_h, bar_h * 0.5) {
-            fill_path(pm, &track, colors.track_bg);
-        }
-        let fw = bar_w * fill_frac.clamp(0.0, 1.0);
-        if fw > 1.0 {
-            if let Some(fill) = rounded_rect(bar_x0, bar_y, fw.max(bar_h), bar_h, bar_h * 0.5) {
-                fill_path(pm, &fill, bar_color);
-            }
-        }
+        let bar = CardRect { x: bar_x0, y: bar_y, w: bar_w, h: bar_h };
+        draw_progress(pm, bar, bar_w * fill_frac.clamp(0.0, 1.0), colors.track_bg, bar_color);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3495,6 +3215,38 @@ impl NotchState {
         }
     }
 
+    fn render_shelf_pill(
+        &mut self,
+        pm: &mut Pixmap,
+        right: f32,
+        y: f32,
+        alpha: f32,
+        colors: &IslandColors,
+    ) {
+        let s = self.scale;
+        let lbl = format!("Shelf ({})", self.file_shelf.len());
+        let (lw, lh) = measure(&lbl, 8.8 * s, FontKind::Bold);
+        let w = lw + 12.0 * s;
+        let h = 18.0 * s;
+        let r = HitRect {
+            kind: NotchHit::DrawerShelf,
+            x0: right - w,
+            y0: y,
+            x1: right,
+            y1: y + h,
+        };
+        self.hits.push(r);
+        let active = self.bottom_drawer == BottomDrawer::Shelf;
+        let hov = self.hovered_hit == Some(NotchHit::DrawerShelf);
+        if let Some(bg) = rounded_rect(r.x0, r.y0, w, h, h * 0.5) {
+            fill_path(pm, &bg, if active { colors.pill_active } else if hov { colors.pill_hover } else { colors.pill_fill });
+            if active {
+                stroke_path(pm, &bg, with_alpha(colors.accent, (150.0 * alpha) as u8), 0.9 * s);
+            }
+        }
+        draw_text(pm, &lbl, r.x0 + 6.0 * s, r.y0 + (h - lh) * 0.5, 8.8 * s, FontKind::Bold, if active { colors.accent } else { colors.text_dim });
+    }
+
     fn render_left_call_card(
         &mut self,
         pm: &mut Pixmap,
@@ -3517,28 +3269,8 @@ impl NotchState {
         let show_shelf = !self.file_shelf.is_empty() || self.bottom_drawer == BottomDrawer::Shelf;
         let elapsed = self.call_elapsed_text().unwrap_or_else(|| "0:00".to_string());
         if show_shelf {
-            let slbl = format!("Shelf ({})", self.file_shelf.len());
-            let (slw, slh) = measure(&slbl, 8.8 * s, FontKind::Bold);
-            let spw = slw + 12.0 * s;
-            let sph = 18.0 * s;
-            let sr = HitRect {
-                kind: NotchHit::DrawerShelf,
-                x0: lx + lw - spw,
-                y0: top_y + 1.0 * s,
-                x1: lx + lw,
-                y1: top_y + 1.0 * s + sph,
-            };
             // Push before CallFocusWindow header so Shelf clicks win hit-testing.
-            self.hits.push(sr);
-            let active = self.bottom_drawer == BottomDrawer::Shelf;
-            let hov = self.hovered_hit == Some(NotchHit::DrawerShelf);
-            if let Some(bg) = rounded_rect(sr.x0, sr.y0, spw, sph, sph * 0.5) {
-                fill_path(pm, &bg, if active { colors.pill_active } else if hov { colors.pill_hover } else { colors.pill_fill });
-                if active {
-                    stroke_path(pm, &bg, with_alpha(colors.accent, (150.0 * alpha) as u8), 0.9 * s);
-                }
-            }
-            draw_text(pm, &slbl, sr.x0 + 6.0 * s, sr.y0 + (sph - slh) * 0.5, 8.8 * s, FontKind::Bold, if active { colors.accent } else { colors.text_dim });
+            self.render_shelf_pill(pm, lx + lw, top_y + 1.0 * s, alpha, colors);
         }
 
         // Clickable header focuses the call window
@@ -3554,20 +3286,7 @@ impl NotchState {
         let ico_sz = 38.0 * s;
         let ico_cy = top_y + ico_sz * 0.5;
         if let Some(ico) = get_exe_icon_opt(&call.exe_path) {
-            let paint = PixmapPaint {
-                opacity: alpha,
-                quality: FilterQuality::Bilinear,
-                ..Default::default()
-            };
-            let sc = ico_sz / ico.width().max(1) as f32;
-            pm.draw_pixmap(
-                0,
-                0,
-                ico.as_ref(),
-                &paint,
-                Transform::from_scale(sc, sc).post_translate(lx, top_y),
-                None,
-            );
+            draw_scaled(pm, &ico, lx, top_y, ico_sz, alpha);
         } else if let Some(bg) = circle(lx + ico_sz * 0.5, ico_cy, ico_sz * 0.44) {
             fill_path(pm, &bg, with_alpha(green, (46.0 * alpha) as u8));
             if let Some(dot) = circle(lx + ico_sz * 0.5, ico_cy, 6.0 * s) {
@@ -3685,27 +3404,7 @@ impl NotchState {
         draw_clock_icon(pm, lx + 6.0 * s, top_y + 7.0 * s, 5.5 * s, colors.accent, s);
         draw_text(pm, "Quick Timer", lx + 16.0 * s, top_y, 10.5 * s, FontKind::Bold, colors.text);
         if !self.file_shelf.is_empty() || self.bottom_drawer == BottomDrawer::Shelf {
-            let slbl = format!("Shelf ({})", self.file_shelf.len());
-            let (slw, slh) = measure(&slbl, 8.8 * s, FontKind::Bold);
-            let spw = slw + 12.0 * s;
-            let sph = 18.0 * s;
-            let sr = HitRect {
-                kind: NotchHit::DrawerShelf,
-                x0: lx + lw - spw,
-                y0: top_y - 1.5 * s,
-                x1: lx + lw,
-                y1: top_y - 1.5 * s + sph,
-            };
-            self.hits.push(sr);
-            let active = self.bottom_drawer == BottomDrawer::Shelf;
-            let hov = self.hovered_hit == Some(NotchHit::DrawerShelf);
-            if let Some(bg) = rounded_rect(sr.x0, sr.y0, spw, sph, sph * 0.5) {
-                fill_path(pm, &bg, if active { colors.pill_active } else if hov { colors.pill_hover } else { colors.pill_fill });
-                if active {
-                    stroke_path(pm, &bg, with_alpha(colors.accent, (150.0 * alpha) as u8), 0.9 * s);
-                }
-            }
-            draw_text(pm, &slbl, sr.x0 + 6.0 * s, sr.y0 + (sph - slh) * 0.5, 8.8 * s, FontKind::Bold, if active { colors.accent } else { colors.text_dim });
+            self.render_shelf_pill(pm, lx + lw, top_y - 1.5 * s, alpha, colors);
         } else {
             let badge = match self.quick_timer.status() {
                 notch_tools::TimerStatus::Running => "Running",
@@ -3743,15 +3442,8 @@ impl NotchState {
         if self.quick_timer.is_active() {
             let bar_y = lay.left_card.y + 78.0 * s;
             let bar_h = 3.8 * s;
-            if let Some(tr) = rounded_rect(lx, bar_y, lw, bar_h, bar_h * 0.5) {
-                fill_path(pm, &tr, colors.track_bg);
-            }
-            let fw = lw * self.quick_timer.progress(now_ms);
-            if fw > 1.0 {
-                if let Some(fl) = rounded_rect(lx, bar_y, fw.max(bar_h), bar_h, bar_h * 0.5) {
-                    fill_path(pm, &fl, colors.accent);
-                }
-            }
+            let bar = CardRect { x: lx, y: bar_y, w: lw, h: bar_h };
+            draw_progress(pm, bar, lw * self.quick_timer.progress(now_ms), colors.track_bg, colors.accent);
         }
 
         // Preset pills: 5m | 15m | 25m | +1m
@@ -3859,47 +3551,17 @@ impl NotchState {
 
         // 48x48 rounded album art
         if let Some(ref cached) = self.art_expanded {
-            let paint = PixmapPaint {
-                opacity: alpha,
-                quality: FilterQuality::Bilinear,
-                ..Default::default()
-            };
-            let sc = lay.art_size / cached.pixmap.width() as f32;
-            pm.draw_pixmap(
-                0,
-                0,
-                cached.pixmap.as_ref(),
-                &paint,
-                Transform::from_scale(sc, sc).post_translate(lay.art_x, lay.art_y),
-                None,
-            );
+            draw_scaled(pm, &cached.pixmap, lay.art_x, lay.art_y, lay.art_size, alpha);
             if let Some(rim) = rounded_rect(lay.art_x, lay.art_y, lay.art_size, lay.art_size, 10.0 * s) {
                 stroke_path(pm, &rim, colors.card_border, 0.9 * s);
             }
-        } else if let Some(ico) = (!self.snap.media_source_exe.is_empty())
-            .then(|| get_exe_icon_opt(&self.snap.media_source_exe))
-            .flatten()
-        {
+        } else if let Some(ico) = get_exe_icon_opt(&self.snap.media_source_exe) {
             if let Some(bg) = rounded_rect(lay.art_x, lay.art_y, lay.art_size, lay.art_size, 10.0 * s) {
                 fill_path(pm, &bg, colors.pill_fill);
                 stroke_path(pm, &bg, colors.card_border, 0.9 * s);
             }
             let ico_sz = (lay.art_size * 0.68).round();
-            let paint = PixmapPaint {
-                opacity: alpha,
-                quality: FilterQuality::Bilinear,
-                ..Default::default()
-            };
-            let sc = ico_sz / ico.width().max(1) as f32;
-            pm.draw_pixmap(
-                0,
-                0,
-                ico.as_ref(),
-                &paint,
-                Transform::from_scale(sc, sc)
-                    .post_translate(glow_cx - ico_sz * 0.5, glow_cy - ico_sz * 0.5),
-                None,
-            );
+            draw_scaled(pm, &ico, glow_cx - ico_sz * 0.5, glow_cy - ico_sz * 0.5, ico_sz, alpha);
         } else {
             if let Some(bg) = rounded_rect(lay.art_x, lay.art_y, lay.art_size, lay.art_size, 10.0 * s) {
                 fill_path(pm, &bg, with_alpha(colors.accent, (36.0 * alpha) as u8));
@@ -3914,15 +3576,6 @@ impl NotchState {
         } else {
             self.demo.shuffle
         };
-
-        // 4-bar equalizer on right
-        let viz_color = if playing {
-            colors.accent
-        } else {
-            with_alpha(colors.text_dim, (110.0 * alpha) as u8)
-        };
-        let bars4 = [self.viz_bars[0], self.viz_bars[2], self.viz_bars[3], self.viz_bars[4]];
-        draw_visualizer_bars_n(pm, lay.viz_x, lay.viz_y, 18.0 * s, 14.0 * s, &bars4, viz_color, s);
 
         // Title & artist
         let title_px = 12.8 * s;
@@ -3940,41 +3593,6 @@ impl NotchState {
         if !artist_text.is_empty() {
             let fitted_artist = fit_ellipsis(artist_text, artist_px, FontKind::Regular, lay.meta_w);
             draw_text(pm, &fitted_artist, lay.meta_x, lay.artist_y, artist_px, FontKind::Regular, colors.text_dim);
-        }
-
-        // Progress row
-        let (pos, dur) = self.current_media_position();
-        let frac = if dur > 0.0 {
-            (pos / dur).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        let ts_px = 9.5 * s;
-        let elapsed_str = format_duration_mmss(pos);
-        let rem_str = format_remaining_mmss(pos, dur);
-        let (_, ts_h) = measure(&elapsed_str, ts_px, FontKind::Regular);
-        let (rem_w, _) = measure(&rem_str, ts_px, FontKind::Regular);
-        draw_text(pm, &elapsed_str, lay.elapsed_x, lay.progress_y - ts_h * 0.5, ts_px, FontKind::Regular, colors.text_dim);
-        draw_text(pm, &rem_str, lay.rem_right_x - rem_w, lay.progress_y - ts_h * 0.5, ts_px, FontKind::Regular, colors.text_dim);
-
-        let seek_hovered = self.hovered_hit == Some(NotchHit::SeekBar)
-            || matches!(self.dragging, Some((DragTarget::Seek, _)));
-        let bar_h = if seek_hovered { 5.5 * s } else { 4.0 * s };
-        let bar_y = lay.progress_y - bar_h * 0.5;
-        let bar_w = lay.seek_bar.x1 - lay.seek_bar.x0;
-        if let Some(track) = rounded_rect(lay.seek_bar.x0, bar_y, bar_w, bar_h, bar_h * 0.5) {
-            fill_path(pm, &track, colors.track_bg);
-        }
-        let fill_w = bar_w * frac;
-        if fill_w > 1.0 {
-            if let Some(fill) = rounded_rect(lay.seek_bar.x0, bar_y, fill_w.max(bar_h), bar_h, bar_h * 0.5) {
-                fill_path(pm, &fill, colors.accent);
-            }
-        }
-        if seek_hovered && dur > 0.0 {
-            if let Some(knob) = circle(lay.seek_bar.x0 + fill_w, lay.progress_y, 4.6 * s) {
-                fill_path(pm, &knob, colors.text);
-            }
         }
 
         // 5-button transport row
@@ -4111,6 +3729,50 @@ impl NotchState {
         }
     }
 
+    /// The parts of the media card that move while a song plays. Nothing else may draw over them.
+    fn render_media_live(&self, pm: &mut Pixmap, lay: &SplitDeckLayout, alpha: f32, colors: &IslandColors) {
+        let s = self.scale;
+        let (_, _, _, playing) = self.current_media_meta();
+
+        // 4-bar equalizer on right
+        let viz_color = if playing {
+            colors.accent
+        } else {
+            with_alpha(colors.text_dim, (110.0 * alpha) as u8)
+        };
+        let bars4 = [self.viz_bars[0], self.viz_bars[2], self.viz_bars[3], self.viz_bars[4]];
+        draw_visualizer_bars_n(pm, lay.viz_x, lay.viz_y, 18.0 * s, 14.0 * s, &bars4, viz_color, s);
+
+        // Progress row
+        let (pos, dur) = self.current_media_position();
+        let frac = if dur > 0.0 {
+            (pos / dur).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let ts_px = 9.5 * s;
+        let elapsed_str = format_duration_mmss(pos);
+        let rem_str = format_remaining_mmss(pos, dur);
+        let (_, ts_h) = measure(&elapsed_str, ts_px, FontKind::Regular);
+        let (rem_w, _) = measure(&rem_str, ts_px, FontKind::Regular);
+        draw_text(pm, &elapsed_str, lay.elapsed_x, lay.progress_y - ts_h * 0.5, ts_px, FontKind::Regular, colors.text_dim);
+        draw_text(pm, &rem_str, lay.rem_right_x - rem_w, lay.progress_y - ts_h * 0.5, ts_px, FontKind::Regular, colors.text_dim);
+
+        let seek_hovered = self.hovered_hit == Some(NotchHit::SeekBar)
+            || matches!(self.dragging, Some((DragTarget::Seek, _)));
+        let bar_h = if seek_hovered { 5.5 * s } else { 4.0 * s };
+        let bar_y = lay.progress_y - bar_h * 0.5;
+        let bar_w = lay.seek_bar.x1 - lay.seek_bar.x0;
+        let fill_w = bar_w * frac;
+        let seek_track = CardRect { x: lay.seek_bar.x0, y: bar_y, w: bar_w, h: bar_h };
+        draw_progress(pm, seek_track, fill_w, colors.track_bg, colors.accent);
+        if seek_hovered && dur > 0.0 {
+            if let Some(knob) = circle(lay.seek_bar.x0 + fill_w, lay.progress_y, 4.6 * s) {
+                fill_path(pm, &knob, colors.text);
+            }
+        }
+    }
+
     fn render_right_utility_card(
         &mut self,
         pm: &mut Pixmap,
@@ -4237,11 +3899,6 @@ impl NotchState {
             _ => None,
         };
 
-        let sample_peak = |slice: &[f32]| -> f32 {
-            slice.iter().copied().fold(0.0f32, |acc, v| {
-                if v.is_finite() { acc.max(v) } else { acc }
-            })
-        };
         let scrub_age_lbl = |idx: usize| -> String {
             let age = hist_len.saturating_sub(1 + idx);
             if age == 0 {
@@ -4503,15 +4160,8 @@ impl NotchState {
         }
         let bar_y = row2_y + 28.5 * s;
         let bar_h = 3.5 * s;
-        if let Some(tr) = rounded_rect(x + pad, bar_y, inner_w, bar_h, bar_h * 0.5) {
-            fill_path(pm, &tr, colors.track_bg);
-        }
-        let fw = inner_w * disk_frac;
-        if fw > 1.0 {
-            if let Some(fl) = rounded_rect(x + pad, bar_y, fw.max(bar_h), bar_h, bar_h * 0.5) {
-                fill_path(pm, &fl, disk_col);
-            }
-        }
+        let disk_bar = CardRect { x: x + pad, y: bar_y, w: inner_w, h: bar_h };
+        draw_progress(pm, disk_bar, inner_w * disk_frac, colors.track_bg, disk_col);
 
         // Right card: Live Network toggle + dual log-scaled activity bars
         let net_hov = self.hovered_hit == Some(NotchHit::VitalsNetToggle);
@@ -4782,11 +4432,7 @@ impl NotchState {
             return;
         };
 
-        let items: &[PluginItem] = match payload.popover.as_ref() {
-            Some(pop) if !pop.items.is_empty() => &pop.items,
-            Some(pop) if !pop.tabs.is_empty() => &pop.tabs[0].items,
-            _ => &[],
-        };
+        let items = plugin_items(&snap);
 
         if items.is_empty() {
             let main_txt = payload.bar.text.as_deref().unwrap_or("Ready");
@@ -4847,15 +4493,8 @@ impl NotchState {
                     draw_text(pm, &lf, x + 2.0 * s, ry, 8.8 * s, FontKind::Medium, colors.text);
                     let bar_y = ry + 12.5 * s;
                     let bar_h = 4.5 * s;
-                    if let Some(tr) = rounded_rect(x + 2.0 * s, bar_y, w - 4.0 * s, bar_h, bar_h * 0.5) {
-                        fill_path(pm, &tr, colors.track_bg);
-                    }
-                    let fw = (w - 4.0 * s) * value.clamp(0.0, 1.0);
-                    if fw > 1.0 {
-                        if let Some(fl) = rounded_rect(x + 2.0 * s, bar_y, fw.max(bar_h), bar_h, bar_h * 0.5) {
-                            fill_path(pm, &fl, colors.accent);
-                        }
-                    }
+                    let bar = CardRect { x: x + 2.0 * s, y: bar_y, w: w - 4.0 * s, h: bar_h };
+                    draw_progress(pm, bar, bar.w * value.clamp(0.0, 1.0), colors.track_bg, colors.accent);
                     ry += 22.0 * s;
                     shown += 1;
                 }
@@ -4914,59 +4553,48 @@ impl NotchState {
     ) {
         let s = self.scale;
         let lyr = notch_lyrics::snapshot();
+        self.lyrics_line = None;
         let msg_px = 11.0 * s;
         let grip_reserve = 12.0 * s;
         let text_h = (h - grip_reserve).max(20.0 * s);
 
-        match lyr.status {
-            LyricsStatus::Idle => {
-                let (tw, th) = measure("Play a track to see lyrics", msg_px, FontKind::Regular);
-                draw_text(pm, "Play a track to see lyrics", x + (w - tw) * 0.5, y + (text_h - th) * 0.45, msg_px, FontKind::Regular, colors.text_dim);
-            }
-            LyricsStatus::Loading => {
-                let (tw, th) = measure("Loading lyrics...", msg_px, FontKind::Regular);
-                draw_text(pm, "Loading lyrics...", x + (w - tw) * 0.5, y + (text_h - th) * 0.45, msg_px, FontKind::Regular, colors.text_dim);
-            }
-            LyricsStatus::NotFound => {
-                let (tw, th) = measure("No lyrics found", msg_px, FontKind::Regular);
-                draw_text(pm, "No lyrics found", x + (w - tw) * 0.5, y + (text_h - th) * 0.45, msg_px, FontKind::Regular, colors.text_dim);
-            }
-            LyricsStatus::Error => {
-                let (tw, th) = measure("Lyrics unavailable", msg_px, FontKind::Regular);
-                draw_text(pm, "Lyrics unavailable", x + (w - tw) * 0.5, y + (text_h - th) * 0.45, msg_px, FontKind::Regular, colors.text_dim);
-            }
-            LyricsStatus::Ready => {
-                if lyr.lines.is_empty() {
-                    let (tw, th) = measure("No lyrics found", msg_px, FontKind::Regular);
-                    draw_text(pm, "No lyrics found", x + (w - tw) * 0.5, y + (text_h - th) * 0.45, msg_px, FontKind::Regular, colors.text_dim);
+        let message = match lyr.status {
+            LyricsStatus::Idle => Some("Play a track to see lyrics"),
+            LyricsStatus::Loading => Some("Loading lyrics..."),
+            LyricsStatus::NotFound => Some("No lyrics found"),
+            LyricsStatus::Error => Some("Lyrics unavailable"),
+            LyricsStatus::Ready => lyr.lines.is_empty().then_some("No lyrics found"),
+        };
+        if let Some(msg) = message {
+            let (tw, th) = measure(msg, msg_px, FontKind::Regular);
+            draw_text(pm, msg, x + (w - tw) * 0.5, y + (text_h - th) * 0.45, msg_px, FontKind::Regular, colors.text_dim);
+        } else {
+            let active_idx = notch_lyrics::active_line_index(&lyr, pos_secs);
+            self.lyrics_line = active_idx;
+            let visible = ((text_h / (20.0 * s)).floor() as usize).clamp(4, 24);
+            let context_above = (visible / 3).max(1);
+            let start = match active_idx {
+                Some(idx) => idx
+                    .saturating_sub(context_above)
+                    .min(lyr.lines.len().saturating_sub(visible)),
+                None => 0,
+            };
+            let row_h = (text_h / visible as f32).min(22.0 * s).max(16.0 * s);
+            for (row, i) in (start..(start + visible).min(lyr.lines.len())).enumerate() {
+                let line = &lyr.lines[i];
+                let is_active = lyr.synced && active_idx == Some(i);
+                let px = if is_active { 11.8 * s } else { 10.2 * s };
+                let kind = if is_active { FontKind::Bold } else { FontKind::Regular };
+                let col = if is_active {
+                    colors.text
                 } else {
-                    let active_idx = notch_lyrics::active_line_index(&lyr, pos_secs);
-                    let visible = ((text_h / (20.0 * s)).floor() as usize).clamp(4, 24);
-                    let context_above = (visible / 3).max(1);
-                    let start = match active_idx {
-                        Some(idx) => idx
-                            .saturating_sub(context_above)
-                            .min(lyr.lines.len().saturating_sub(visible)),
-                        None => 0,
-                    };
-                    let row_h = (text_h / visible as f32).min(22.0 * s).max(16.0 * s);
-                    for (row, i) in (start..(start + visible).min(lyr.lines.len())).enumerate() {
-                        let line = &lyr.lines[i];
-                        let is_active = lyr.synced && active_idx == Some(i);
-                        let px = if is_active { 11.8 * s } else { 10.2 * s };
-                        let kind = if is_active { FontKind::Bold } else { FontKind::Regular };
-                        let col = if is_active {
-                            colors.text
-                        } else {
-                            colors.text_dim
-                        };
-                        let txt = if line.text.trim().is_empty() { "♪" } else { line.text.trim() };
-                        let fitted = fit_ellipsis(txt, px, kind, w - 8.0 * s);
-                        let (tw, th) = measure(&fitted, px, kind);
-                        let ry = y + row as f32 * row_h + (row_h - th) * 0.5;
-                        draw_text(pm, &fitted, x + (w - tw) * 0.5, ry, px, kind, col);
-                    }
-                }
+                    colors.text_dim
+                };
+                let txt = if line.text.trim().is_empty() { "♪" } else { line.text.trim() };
+                let fitted = fit_ellipsis(txt, px, kind, w - 8.0 * s);
+                let (tw, th) = measure(&fitted, px, kind);
+                let ry = y + row as f32 * row_h + (row_h - th) * 0.5;
+                draw_text(pm, &fitted, x + (w - tw) * 0.5, ry, px, kind, col);
             }
         }
 
@@ -5242,15 +4870,9 @@ impl NotchState {
         };
         self.hits.push(slider_hit);
         let track_h = 4.5 * s;
-        if let Some(tr) = rounded_rect(lx, slider_y, col_w, track_h, track_h * 0.5) {
-            fill_path(pm, &tr, colors.track_bg);
-        }
         let fw = col_w * vol_eff;
-        if fw > 1.0 {
-            if let Some(fl) = rounded_rect(lx, slider_y, fw.max(track_h), track_h, track_h * 0.5) {
-                fill_path(pm, &fl, colors.accent);
-            }
-        }
+        let vol_bar = CardRect { x: lx, y: slider_y, w: col_w, h: track_h };
+        draw_progress(pm, vol_bar, fw, colors.track_bg, colors.accent);
         let thumb_x = (lx + fw).clamp(lx + 5.0 * s, lx + col_w - 5.0 * s);
         if let Some(th) = circle(thumb_x, slider_y + track_h * 0.5, 5.2 * s) {
             fill_path(pm, &th, colors.text);
@@ -5442,8 +5064,7 @@ impl NotchState {
                     .snap((EXPANDED_DECK_H_DIP + new_h_dip) * self.scale);
             }
         }
-        self.needs_render = true;
-        frameclock::set_animating(true);
+        self.request_frame();
     }
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
@@ -5469,8 +5090,7 @@ impl NotchState {
 
         if self.cfg.notch.idle_style == NotchIdleStyle::AutoHide && !self.hovered_strip {
             self.hovered_strip = true;
-            self.needs_render = true;
-            frameclock::set_animating(true);
+            self.request_frame();
         }
 
         if !self.expanded && self.cfg.notch.expand_on_hover && !self.hud_active && !self.toast.active {
@@ -5498,8 +5118,7 @@ impl NotchState {
             if new_hit != self.hovered_hit || new_scrub != self.vitals_scrub_slot {
                 self.hovered_hit = new_hit;
                 self.vitals_scrub_slot = new_scrub;
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
         }
     }
@@ -5516,12 +5135,10 @@ impl NotchState {
         if self.expanded && !self.demo.pinned {
             self.set_timer_leave();
         } else if self.expanded {
-            self.needs_render = true;
-            frameclock::set_animating(true);
+            self.request_frame();
         } else if self.cfg.notch.idle_style == NotchIdleStyle::AutoHide && self.hovered_strip {
             self.hovered_strip = false;
-            self.needs_render = true;
-            frameclock::set_animating(true);
+            self.request_frame();
         }
     }
 
@@ -5548,36 +5165,31 @@ impl NotchState {
                     }
                 }
             }
-            NotchHit::CallToggleMic => {
+            NotchHit::CallToggleMic | NotchHit::SideMic => {
                 self.mic_cache = notch_tools::toggle_mic_mute();
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
 
             // Left card: Quick Timer
             NotchHit::TimerPreset(mins) => {
                 self.quick_timer.start_minutes(mins, unsafe { GetTickCount64() });
                 self.sync_quick_timer();
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::TimerAddMin => {
                 self.quick_timer.add_minute(unsafe { GetTickCount64() });
                 self.sync_quick_timer();
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::TimerToggle => {
                 self.quick_timer.toggle_pause(unsafe { GetTickCount64() });
                 self.sync_quick_timer();
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::TimerReset => {
                 self.quick_timer.reset();
                 self.sync_quick_timer();
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
 
             // Left card: Media transport & drawers
@@ -5588,8 +5200,7 @@ impl NotchState {
                 } else if self.demo.active {
                     self.demo.shuffle = !self.demo.shuffle;
                 }
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::Prev => {
                 if self.snap.media_available {
@@ -5597,8 +5208,7 @@ impl NotchState {
                 } else if self.demo.active {
                     self.demo.position_secs = 0.0;
                 }
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::PlayPause => {
                 if self.snap.media_available {
@@ -5608,8 +5218,7 @@ impl NotchState {
                 } else if self.demo.active {
                     self.demo.playing = !self.demo.playing;
                 }
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::Next => {
                 if self.snap.media_available {
@@ -5617,8 +5226,7 @@ impl NotchState {
                 } else if self.demo.active {
                     self.demo.position_secs = 0.0;
                 }
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::MediaAudio => {
                 self.bottom_drawer = if self.bottom_drawer == BottomDrawer::Audio {
@@ -5627,8 +5235,7 @@ impl NotchState {
                     sysctrl::request_media_refresh();
                     BottomDrawer::Audio
                 };
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::SeekBar => {
                 self.dragging = Some((DragTarget::Seek, h));
@@ -5644,8 +5251,7 @@ impl NotchState {
                     self.maybe_request_lyrics();
                     BottomDrawer::Lyrics
                 };
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::DrawerUpNext => {
                 self.bottom_drawer = if self.bottom_drawer == BottomDrawer::UpNext {
@@ -5654,8 +5260,7 @@ impl NotchState {
                     sysctrl::request_media_refresh();
                     BottomDrawer::UpNext
                 };
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::DrawerShelf => {
                 self.bottom_drawer = if self.bottom_drawer == BottomDrawer::Shelf {
@@ -5663,8 +5268,7 @@ impl NotchState {
                 } else {
                     BottomDrawer::Shelf
                 };
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::ShelfItem(idx) => {
                 if let Some(item) = self.file_shelf.items().get(idx).cloned() {
@@ -5679,8 +5283,7 @@ impl NotchState {
                     if self.file_shelf.is_empty() && self.bottom_drawer == BottomDrawer::Shelf {
                         self.bottom_drawer = BottomDrawer::None;
                     }
-                    self.needs_render = true;
-                    frameclock::set_animating(true);
+                    self.request_frame();
                 }
             }
             NotchHit::ShelfClear => {
@@ -5688,8 +5291,7 @@ impl NotchState {
                 if self.bottom_drawer == BottomDrawer::Shelf {
                     self.bottom_drawer = BottomDrawer::None;
                 }
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
 
             // Bottom drawer controls
@@ -5698,14 +5300,12 @@ impl NotchState {
                     sysctrl::set_media_source(Some(sess.app_id.clone()));
                     sysctrl::request_media_refresh();
                 }
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::AudioMute => {
                 sysctrl::toggle_mute();
                 self.snap.muted = !self.snap.muted;
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::AudioVolSlider => {
                 self.dragging = Some((DragTarget::AudioVolume, h));
@@ -5720,15 +5320,13 @@ impl NotchState {
                 unsafe {
                     SetCapture(self.win.hwnd);
                 }
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::AudioSourceAuto => {
                 sysctrl::set_media_source(None);
                 self.snap.media_selected_source = None;
                 sysctrl::request_media_refresh();
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::AudioSource(idx) => {
                 if let Some(sess) = self.snap.media_sessions.get(idx) {
@@ -5737,8 +5335,7 @@ impl NotchState {
                     self.snap.media_selected_source = Some(id);
                     sysctrl::request_media_refresh();
                 }
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::AudioPreferredPlayer => {
                 let mut options: Vec<String> = vec![String::new()];
@@ -5758,8 +5355,7 @@ impl NotchState {
                 }
                 sysctrl::set_media_preferences(next, self.cfg.notch.include_other_players);
                 sysctrl::request_media_refresh();
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::AudioIncludeOthers => {
                 let next = !self.cfg.notch.include_other_players;
@@ -5769,8 +5365,7 @@ impl NotchState {
                 }
                 sysctrl::set_media_preferences(self.cfg.notch.preferred_player.clone(), next);
                 sysctrl::request_media_refresh();
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
 
             // Right card header
@@ -5781,8 +5376,7 @@ impl NotchState {
                 self.vitals_cache = vit;
                 self.push_vitals_history(vit);
                 self.sync_vitals_timer();
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::UtilTabPlugins => {
                 self.utility_tab = UtilityTab::Plugins;
@@ -5792,8 +5386,7 @@ impl NotchState {
                 if self.selected_plugin_idx >= self.plugins_cache.len() {
                     self.selected_plugin_idx = 0;
                 }
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             NotchHit::DeckSettings | NotchHit::PluginsOpenSettings => {
                 launcher_ui::open_or_focus_launcher();
@@ -5803,8 +5396,7 @@ impl NotchState {
                 let count = (self.vitals_cache.disk_count as usize).min(notch_tools::MAX_DISK_DRIVES);
                 if count > 1 {
                     self.vitals_disk_idx = (self.vitals_disk_idx + 1) % count;
-                    self.needs_render = true;
-                    frameclock::set_animating(true);
+                    self.request_frame();
                 }
             }
             NotchHit::VitalsNetToggle => {
@@ -5813,8 +5405,7 @@ impl NotchState {
                     VitalsChartMode::Network => VitalsChartMode::CpuRam,
                 };
                 self.vitals_scrub_slot = None;
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
 
             // Plugins
@@ -5822,16 +5413,14 @@ impl NotchState {
                 if self.plugins_cache.len() > 1 {
                     let len = self.plugins_cache.len();
                     self.selected_plugin_idx = (self.selected_plugin_idx + len - 1) % len;
-                    self.needs_render = true;
-                    frameclock::set_animating(true);
+                    self.request_frame();
                 }
             }
             NotchHit::PluginNext => {
                 if self.plugins_cache.len() > 1 {
                     let len = self.plugins_cache.len();
                     self.selected_plugin_idx = (self.selected_plugin_idx + 1) % len;
-                    self.needs_render = true;
-                    frameclock::set_animating(true);
+                    self.request_frame();
                 }
             }
             NotchHit::PluginPin => {
@@ -5846,55 +5435,38 @@ impl NotchState {
                     if config::update(|c| c.notch.pinned_plugin_id = next).is_ok() {
                         self.post_reload_config();
                     }
-                    self.needs_render = true;
-                    frameclock::set_animating(true);
+                    self.request_frame();
                 }
             }
             NotchHit::PluginRefresh => {
                 if let Some(snap) = self.plugins_cache.get(self.selected_plugin_idx) {
                     plugins::trigger_refresh(&snap.id);
-                    self.needs_render = true;
-                    frameclock::set_animating(true);
+                    self.request_frame();
                 }
             }
             NotchHit::PluginAction(item_idx) => {
                 if let Some(snap) = self.plugins_cache.get(self.selected_plugin_idx) {
-                    let items: &[PluginItem] = match snap
-                        .payload
-                        .as_ref()
-                        .and_then(|p| p.popover.as_ref())
-                    {
-                        Some(pop) if !pop.items.is_empty() => &pop.items,
-                        Some(pop) if !pop.tabs.is_empty() => &pop.tabs[0].items,
-                        _ => &[],
-                    };
                     if let Some(PluginItem::Action {
                         open_url,
                         action_id,
                         ..
-                    }) = items.get(item_idx)
+                    }) = plugin_items(snap).get(item_idx)
                     {
                         if let Some(url) = open_url.as_deref() {
                             plugins::open_plugin_url(url);
                         } else if let Some(aid) = action_id.as_deref() {
                             plugins::trigger_action(&snap.id, aid);
                         }
-                        self.needs_render = true;
-                        frameclock::set_animating(true);
+                        self.request_frame();
                     }
                 }
             }
 
-            // Floating side buttons
+            // Floating side button (SideMic shares the call card's mic toggle)
             NotchHit::SideSnip => {
                 self.collapse_immediate();
                 self.render(false);
                 crate::launcher::open("ms-screenclip:");
-            }
-            NotchHit::SideMic => {
-                self.mic_cache = notch_tools::toggle_mic_mute();
-                self.needs_render = true;
-                frameclock::set_animating(true);
             }
         }
     }
@@ -5909,8 +5481,7 @@ impl NotchState {
             if !self.expanded {
                 self.expand_now();
             } else {
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
         }
     }
@@ -5925,8 +5496,7 @@ impl NotchState {
                     if self.file_shelf.is_empty() && self.bottom_drawer == BottomDrawer::Shelf {
                         self.bottom_drawer = BottomDrawer::None;
                     }
-                    self.needs_render = true;
-                    frameclock::set_animating(true);
+                    self.request_frame();
                 }
                 return;
             }
@@ -5936,10 +5506,6 @@ impl NotchState {
         if self.cfg.notch.idle_style == NotchIdleStyle::AutoHide {
             self.hovered_strip = false;
         }
-    }
-
-    fn on_lbutton_up(&mut self) {
-        self.end_drag();
     }
 
     fn on_timer(&mut self, id: usize) {
@@ -5974,12 +5540,11 @@ impl NotchState {
                 self.last_lbutton_down = down;
 
                 let fg = unsafe { GetForegroundWindow().0 as isize };
-                if self.dragging.is_none() && clicked_edge && !self.cursor_in_interactive_screen() {
-                    self.collapse_animated();
-                    if self.cfg.notch.idle_style == NotchIdleStyle::AutoHide {
-                        self.hovered_strip = false;
-                    }
-                } else if !self.demo.pinned && fg != 0 && self.prev_fg_hwnd != 0 && fg != self.prev_fg_hwnd {
+                let clicked_away =
+                    self.dragging.is_none() && clicked_edge && !self.cursor_in_interactive_screen();
+                let focus_moved =
+                    !self.demo.pinned && fg != 0 && self.prev_fg_hwnd != 0 && fg != self.prev_fg_hwnd;
+                if clicked_away || focus_moved {
                     self.collapse_animated();
                     if self.cfg.notch.idle_style == NotchIdleStyle::AutoHide {
                         self.hovered_strip = false;
@@ -5990,16 +5555,14 @@ impl NotchState {
                 self.kill_timer_hud();
                 if self.hud_active {
                     self.hud_active = false;
-                    self.needs_render = true;
-                    frameclock::set_animating(true);
+                    self.request_frame();
                 }
             }
             TIMER_TOAST_TIMEOUT => {
                 self.kill_timer_toast();
                 if self.toast.active {
                     self.toast.active = false;
-                    self.needs_render = true;
-                    frameclock::set_animating(true);
+                    self.request_frame();
                 }
             }
             TIMER_VITALS_1S => {
@@ -6014,8 +5577,7 @@ impl NotchState {
                 let vit = notch_tools::sample_vitals();
                 self.vitals_cache = vit;
                 self.push_vitals_history(vit);
-                self.needs_render = true;
-                frameclock::set_animating(true);
+                self.request_frame();
             }
             TIMER_CALL_POLL => {
                 if !self.cfg.notch.enabled || self.fullscreen_lowered {
@@ -6025,39 +5587,7 @@ impl NotchState {
                 if !self.snap.media_available || !self.snap.media_playing || self.snap.media_is_fallback {
                     sysctrl::request_media_refresh();
                 }
-                match notch_tools::detect_active_call() {
-                    Some((app_name, exe_path)) => {
-                        self.call_miss_count = 0;
-                        let changed = self
-                            .active_call
-                            .as_ref()
-                            .map(|c| c.app_name != app_name)
-                            .unwrap_or(true);
-                        if changed {
-                            self.active_call = Some(notch_tools::ActiveCall {
-                                app_name,
-                                exe_path,
-                                started_ms: unsafe { GetTickCount64() },
-                            });
-                        }
-                        self.mic_cache = notch_tools::read_mic_state();
-                        self.sync_call_timer();
-                        self.needs_render = true;
-                        frameclock::set_animating(true);
-                    }
-                    None => {
-                        if self.active_call.is_some() {
-                            self.call_miss_count = self.call_miss_count.saturating_add(1);
-                            if self.call_miss_count >= 2 {
-                                self.active_call = None;
-                                self.call_miss_count = 0;
-                                self.sync_call_timer();
-                            }
-                            self.needs_render = true;
-                            frameclock::set_animating(true);
-                        }
-                    }
-                }
+                notch_tools::request_call_check(self.win.hwnd);
             }
             TIMER_QUICK_TIMER => {
                 let now_ms = unsafe { GetTickCount64() };
@@ -6067,17 +5597,52 @@ impl NotchState {
                     if !self.expanded {
                         self.start_toast("Timer Done".to_string(), String::new());
                     } else {
-                        self.needs_render = true;
-                        frameclock::set_animating(true);
+                        self.request_frame();
                     }
                 } else if self.quick_timer.is_running() {
-                    self.needs_render = true;
-                    frameclock::set_animating(true);
+                    self.request_frame();
                 } else {
                     self.sync_quick_timer();
                 }
             }
             _ => {}
+        }
+    }
+
+    fn on_call_checked(&mut self) {
+        if !self.cfg.notch.enabled || self.fullscreen_lowered {
+            return;
+        }
+        match notch_tools::take_call_check() {
+            Some((app_name, exe_path)) => {
+                self.call_miss_count = 0;
+                let changed = self
+                    .active_call
+                    .as_ref()
+                    .map(|c| c.app_name != app_name)
+                    .unwrap_or(true);
+                if changed {
+                    self.active_call = Some(notch_tools::ActiveCall {
+                        app_name,
+                        exe_path,
+                        started_ms: unsafe { GetTickCount64() },
+                    });
+                }
+                self.mic_cache = notch_tools::cached_mic_state();
+                self.sync_call_timer();
+                self.request_frame();
+            }
+            None => {
+                if self.active_call.is_some() {
+                    self.call_miss_count = self.call_miss_count.saturating_add(1);
+                    if self.call_miss_count >= 2 {
+                        self.active_call = None;
+                        self.call_miss_count = 0;
+                        self.sync_call_timer();
+                    }
+                    self.request_frame();
+                }
+            }
         }
     }
 }
@@ -6114,17 +5679,41 @@ fn draw_visualizer_bars_n<const N: usize>(
     }
 }
 
-fn draw_visualizer_bars(
-    pm: &mut Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    levels: &[f32; 5],
-    color: Color,
-    scale: f32,
-) {
-    draw_visualizer_bars_n(pm, x, y, w, h, levels, color, scale);
+/// Draws `src` scaled to `size` wide with its top-left corner at (`x`, `y`).
+fn draw_scaled(pm: &mut Pixmap, src: &Pixmap, x: f32, y: f32, size: f32, alpha: f32) {
+    let paint = PixmapPaint {
+        opacity: alpha,
+        quality: FilterQuality::Bilinear,
+        ..Default::default()
+    };
+    let sc = size / src.width() as f32;
+    pm.draw_pixmap(0, 0, src.as_ref(), &paint, Transform::from_scale(sc, sc).post_translate(x, y), None);
+}
+
+/// Rounded track with `fill_w` of it filled; a non-empty fill is at least as wide as the bar is tall.
+fn draw_progress(pm: &mut Pixmap, bar: CardRect, fill_w: f32, track_col: Color, fill_col: Color) {
+    let CardRect { x, y, w, h } = bar;
+    if let Some(track) = rounded_rect(x, y, w, h, h * 0.5) {
+        fill_path(pm, &track, track_col);
+    }
+    if fill_w > 1.0 {
+        if let Some(fill) = rounded_rect(x, y, fill_w.max(h), h, h * 0.5) {
+            fill_path(pm, &fill, fill_col);
+        }
+    }
+}
+
+fn draw_mic_muted_dot(pm: &mut Pixmap, cx: f32, cy: f32, glow: bool, alpha: f32, s: f32) {
+    let r = if glow { 3.2 * s } else { 3.0 * s };
+    let red = Color::from_rgba8(235, 72, 72, (235.0 * alpha) as u8);
+    if glow {
+        if let Some(halo) = circle(cx, cy, r + 1.8 * s) {
+            fill_path(pm, &halo, with_alpha(red, (48.0 * alpha) as u8));
+        }
+    }
+    if let Some(dot) = circle(cx, cy, r) {
+        fill_path(pm, &dot, red);
+    }
 }
 
 fn draw_music_note_icon(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Color, scale: f32) {
@@ -6252,11 +5841,15 @@ struct SparklineSpec<'a> {
     scale: f32,
 }
 
-fn adaptive_pct_ceiling(samples: &[f32]) -> f32 {
-    let peak = samples
+fn sample_peak(samples: &[f32]) -> f32 {
+    samples
         .iter()
         .copied()
-        .fold(0.0f32, |acc, v| if v.is_finite() { acc.max(v) } else { acc });
+        .fold(0.0f32, |acc, v| if v.is_finite() { acc.max(v) } else { acc })
+}
+
+fn adaptive_pct_ceiling(samples: &[f32]) -> f32 {
+    let peak = sample_peak(samples);
     if peak <= 20.0 {
         25.0
     } else if peak <= 44.0 {
@@ -6267,10 +5860,7 @@ fn adaptive_pct_ceiling(samples: &[f32]) -> f32 {
 }
 
 fn adaptive_net_ceiling(samples: &[f32]) -> f32 {
-    let peak = samples
-        .iter()
-        .copied()
-        .fold(0.0f32, |acc, v| if v.is_finite() { acc.max(v) } else { acc });
+    let peak = sample_peak(samples);
     const STEPS: [f32; 9] = [
         16.0 * 1024.0,
         64.0 * 1024.0,
@@ -6863,44 +6453,20 @@ unsafe extern "system" fn notch_wndproc(
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
             let (x, y) = lparam_xy(lparam);
-            NOTCH.with(|c| {
-                if let Ok(mut g) = c.try_borrow_mut() {
-                    if let Some(st) = g.as_mut() {
-                        st.on_mouse_move(x, y);
-                    }
-                }
-            });
+            with_notch(|st| st.on_mouse_move(x, y));
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            NOTCH.with(|c| {
-                if let Ok(mut g) = c.try_borrow_mut() {
-                    if let Some(st) = g.as_mut() {
-                        st.on_mouse_leave();
-                    }
-                }
-            });
+            with_notch(|st| st.on_mouse_leave());
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_xy(lparam);
-            NOTCH.with(|c| {
-                if let Ok(mut g) = c.try_borrow_mut() {
-                    if let Some(st) = g.as_mut() {
-                        st.on_lbutton_down(x, y);
-                    }
-                }
-            });
+            with_notch(|st| st.on_lbutton_down(x, y));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            NOTCH.with(|c| {
-                if let Ok(mut g) = c.try_borrow_mut() {
-                    if let Some(st) = g.as_mut() {
-                        st.on_lbutton_up();
-                    }
-                }
-            });
+            with_notch(|st| st.end_drag());
             LRESULT(0)
         }
         WM_SETCURSOR => {
@@ -6924,46 +6490,26 @@ unsafe extern "system" fn notch_wndproc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CAPTURECHANGED => {
-            NOTCH.with(|c| {
-                if let Ok(mut g) = c.try_borrow_mut() {
-                    if let Some(st) = g.as_mut() {
-                        st.finish_drag(false);
-                    }
-                }
-            });
+            with_notch(|st| st.finish_drag(false));
             LRESULT(0)
         }
         WM_DROPFILES => {
             let paths = notch_tools::extract_drop_files(wparam);
-            NOTCH.with(|c| {
-                if let Ok(mut g) = c.try_borrow_mut() {
-                    if let Some(st) = g.as_mut() {
-                        st.on_files_dropped(&paths);
-                    }
-                }
-            });
+            with_notch(|st| st.on_files_dropped(&paths));
             LRESULT(0)
         }
         WM_RBUTTONUP => {
             let (x, y) = lparam_xy(lparam);
-            NOTCH.with(|c| {
-                if let Ok(mut g) = c.try_borrow_mut() {
-                    if let Some(st) = g.as_mut() {
-                        st.on_rbutton_up(x, y);
-                    }
-                }
-            });
+            with_notch(|st| st.on_rbutton_up(x, y));
             LRESULT(0)
         }
         WM_TIMER => {
             let id = wparam.0;
-            NOTCH.with(|c| {
-                if let Ok(mut g) = c.try_borrow_mut() {
-                    if let Some(st) = g.as_mut() {
-                        st.on_timer(id);
-                    }
-                }
-            });
+            with_notch(|st| st.on_timer(id));
+            LRESULT(0)
+        }
+        notch_tools::WM_CALL_CHECKED => {
+            with_notch(|st| st.on_call_checked());
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -7162,7 +6708,7 @@ mod tests {
                     assert!(!overlaps, "right header rects overlap: {:?} vs {:?}", a, b);
                 }
             }
-            // Ensure each tab comfortably fits its label at 8.8 * s
+            // Ensure each tab comfortably fits its label
             for (tab_rect, lbl) in [
                 (lay.tab_vitals, "Vitals"),
                 (lay.tab_plugins, "Plugins"),
@@ -7174,9 +6720,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn island_colors_support_dark_and_light_themes() {
-        let dark_pal = Palette {
+    fn test_palettes() -> (Palette, Palette) {
+        let dark = Palette {
             is_dark: true,
             surface: Color::from_rgba8(24, 24, 28, 224),
             surface_solid: Color::from_rgba8(32, 32, 36, 248),
@@ -7187,10 +6732,12 @@ mod tests {
             pill_bg: Color::from_rgba8(32, 32, 36, 240),
             pill_text: Color::from_rgba8(255, 255, 255, 255),
         };
-        let light_pal = Palette {
-            is_dark: false,
-            ..dark_pal
-        };
+        (dark, Palette { is_dark: false, ..dark })
+    }
+
+    #[test]
+    fn island_colors_support_dark_and_light_themes() {
+        let (dark_pal, light_pal) = test_palettes();
 
         let dc = IslandColors::from_palette(&dark_pal, dark_pal.accent, 1.0);
         let lc = IslandColors::from_palette(&light_pal, light_pal.accent, 1.0);
@@ -7260,6 +6807,61 @@ mod tests {
             188.0, 28.0, false, true, tall_drawer, s, false,
         );
         assert!(tall_collapsing.1 >= (EXPANDED_DECK_H_DIP + 200.0 + SHADOW_PAD_B_DIP) as i32);
+    }
+
+    #[test]
+    fn still_hud_stops_asking_for_frames() {
+        let mut cfg = Config::default();
+        cfg.notch.enabled = false;
+        init(&cfg, HWND::default()).unwrap();
+        with_notch(|st| {
+            st.cfg.notch.enabled = true;
+            st.cfg.notch.show_hud = true;
+            st.snap = SystemSnapshot::default();
+            st.snap.volume = 0.8;
+            st.visible = true;
+            st.sync_targets_snap();
+            assert!(st.start_hud(HudKind::Volume { muted: false }, 0.8));
+            let frames = (0..2_000).take_while(|_| st.step_frame()).count();
+            assert!(frames < 2_000 && st.hud_active);
+            assert_eq!((st.cur_hud_t.val, st.cur_hud_val.val), (1.0, 0.8));
+            st.on_timer(TIMER_HUD_TIMEOUT);
+            assert!(!st.hud_active && st.step_frame());
+        });
+        frameclock::set_animating(false);
+        destroy();
+    }
+
+    #[test]
+    fn live_only_frame_matches_a_full_render() {
+        let mut cfg = Config::default();
+        cfg.notch.enabled = false;
+        init(&cfg, HWND::default()).unwrap();
+        with_notch(|st| {
+            st.cfg.notch.enabled = true;
+            st.expanded = true;
+            st.snap = SystemSnapshot::default();
+            st.demo.active = true;
+            st.demo.playing = true;
+            st.sync_targets_snap();
+            for hovered in [None, Some(NotchHit::SeekBar), Some(NotchHit::PlayPause)] {
+                st.hovered_hit = hovered;
+                st.demo.position_secs = 5.0;
+                st.viz_bars = [0.2; 5];
+                st.render(false);
+                st.demo.position_secs = 64.4;
+                st.viz_bars = [0.3, 0.9, 0.55, 0.71, 0.2];
+                assert!(st.render_live_only());
+                let live = st.pixmap.clone().unwrap();
+                st.render(false);
+                assert!(live.data() == st.pixmap.as_ref().unwrap().data());
+            }
+            st.expanded = false;
+            st.sync_targets_snap();
+            st.render(false);
+            assert!(!st.render_live_only());
+        });
+        destroy();
     }
 
     #[test]
@@ -7366,21 +6968,7 @@ mod tests {
 
     #[test]
     fn draw_sparkline_card_renders_cleanly_all_cases() {
-        let dark_pal = Palette {
-            is_dark: true,
-            surface: Color::from_rgba8(24, 24, 28, 224),
-            surface_solid: Color::from_rgba8(32, 32, 36, 248),
-            text: Color::from_rgba8(255, 255, 255, 255),
-            text_dim: Color::from_rgba8(190, 192, 202, 215),
-            border: Color::from_rgba8(255, 255, 255, 34),
-            accent: Color::from_rgba8(10, 132, 255, 255),
-            pill_bg: Color::from_rgba8(32, 32, 36, 240),
-            pill_text: Color::from_rgba8(255, 255, 255, 255),
-        };
-        let light_pal = Palette {
-            is_dark: false,
-            ..dark_pal
-        };
+        let (dark_pal, light_pal) = test_palettes();
         let dc = IslandColors::from_palette(&dark_pal, dark_pal.accent, 1.0);
         let lc = IslandColors::from_palette(&light_pal, light_pal.accent, 1.0);
 

@@ -3,6 +3,7 @@ use crate::msg::{
     INJECT_MAGIC, WM_APP_SHOW_ABOUT, WM_APP_SHOW_FORCE_QUIT, WM_APP_TOGGLE_SPOTLIGHT,
 };
 use crate::tracker::{self, AppGroup};
+use crate::tray;
 use std::thread;
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
@@ -15,10 +16,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_F1, VK_F11, VK_F5, VK_OEM_MINUS, VK_OEM_PLUS, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetAncestor, IsHungAppWindow, IsIconic, IsWindow, IsZoomed,
-    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, TrackPopupMenuEx,
-    GA_ROOTOWNER, MF_GRAYED, MF_SEPARATOR, MF_STRING, SW_SHOWMINNOACTIVE, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CLOSE, WM_NULL,
+    AppendMenuW, CreatePopupMenu, GetAncestor, IsHungAppWindow, IsIconic, IsWindow, IsZoomed,
+    PostMessageW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    GA_ROOTOWNER, MF_GRAYED, MF_SEPARATOR, MF_STRING, SW_SHOWMINNOACTIVE, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,19 +177,7 @@ pub fn show(
             }
         }
 
-        let _ = SetForegroundWindow(menu_hwnd);
-        let cmd = TrackPopupMenuEx(
-            hmenu,
-            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
-            screen_x,
-            screen_y,
-            menu_hwnd,
-            None,
-        );
-        let _ = PostMessageW(menu_hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(hmenu);
-
-        let id = cmd.0 as usize;
+        let id = tray::run_popup_menu(hmenu, menu_hwnd, screen_x, screen_y);
         if id == 0 {
             return;
         }

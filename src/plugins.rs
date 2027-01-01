@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
-use tiny_skia::{BlendMode, Color, FilterQuality, PathBuilder, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{Color, PathBuilder, Pixmap, PixmapPaint, Transform};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -27,18 +27,6 @@ const MAX_FILE_INTERVAL_SECS: u64 = 5;
 const MIN_TIMEOUT_SECS: u64 = 1;
 const MAX_TIMEOUT_SECS: u64 = 60;
 const POLL_WAIT_SLICE_MS: u64 = 40;
-
-fn default_interval() -> u64 {
-    60
-}
-
-fn default_timeout() -> u64 {
-    10
-}
-
-fn default_true() -> bool {
-    true
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -55,9 +43,7 @@ pub struct PluginManifest {
     pub name: String,
     pub description: String,
     pub mode: PluginMode,
-    #[serde(default = "default_interval")]
     pub interval_seconds: u64,
-    #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
     pub command: Vec<String>,
     pub state_file: Option<String>,
@@ -70,8 +56,8 @@ impl Default for PluginManifest {
             name: String::new(),
             description: String::new(),
             mode: PluginMode::Poll,
-            interval_seconds: default_interval(),
-            timeout_seconds: default_timeout(),
+            interval_seconds: 60,
+            timeout_seconds: 10,
             command: Vec::new(),
             state_file: None,
         }
@@ -95,7 +81,6 @@ pub struct PluginPayload {
 #[serde(default, rename_all = "camelCase")]
 pub struct PluginBar {
     pub icon: Option<String>,
-    #[serde(default = "default_true")]
     pub template_icon: bool,
     pub text: Option<String>,
     pub tooltip: Option<String>,
@@ -116,9 +101,7 @@ impl Default for PluginBar {
 #[serde(default, rename_all = "camelCase")]
 pub struct PluginPopover {
     pub width: Option<f32>,
-    #[serde(default)]
     pub tabs: Vec<PluginTab>,
-    #[serde(default)]
     pub items: Vec<PluginItem>,
 }
 
@@ -129,7 +112,6 @@ pub struct PluginTab {
     pub label: String,
     pub icon: Option<String>,
     pub badge_progress: Option<f32>,
-    #[serde(default)]
     pub items: Vec<PluginItem>,
 }
 
@@ -289,20 +271,19 @@ fn sanitize_id_for_filename(id: &str) -> String {
     }
 }
 
+/// True for a relative path with no `..`, root or drive in it.
+fn stays_inside(rel: &Path) -> bool {
+    rel.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
 fn resolve_safe_plugin_asset(plugin_dir: &Path, rel: &str) -> Option<PathBuf> {
     let trimmed = rel.trim();
     if trimmed.is_empty() {
         return None;
     }
     let rel_path = Path::new(trimmed);
-    if rel_path.is_absolute() {
+    if !stays_inside(rel_path) {
         return None;
-    }
-    for comp in rel_path.components() {
-        match comp {
-            Component::Normal(_) | Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-        }
     }
     let candidate = plugin_dir.join(rel_path);
     let canon_dir = fs::canonicalize(plugin_dir).ok()?;
@@ -318,14 +299,8 @@ fn resolve_state_file(manifest: &PluginManifest, plugin_dir: &Path) -> Option<Pa
     match manifest.state_file.as_deref().map(str::trim) {
         Some(rel) if !rel.is_empty() => {
             let rel_path = Path::new(rel);
-            if rel_path.is_absolute() {
+            if !stays_inside(rel_path) {
                 return None;
-            }
-            for comp in rel_path.components() {
-                match comp {
-                    Component::Normal(_) | Component::CurDir => {}
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-                }
             }
             Some(plugin_dir.join(rel_path))
         }
@@ -389,6 +364,27 @@ struct ManagedPlugin {
 impl ManagedPlugin {
     fn matches_spec(&self, disc: &DiscoveredPlugin) -> bool {
         self.dir == disc.dir && self.manifest == disc.manifest
+    }
+
+    /// Stores a fresh payload or error; true when it differs from what was there.
+    fn set_result(&mut self, result: Result<PluginPayload, String>, what: &str) -> bool {
+        match result {
+            Ok(payload) => {
+                if self.payload.as_ref() == Some(&payload) && self.last_error.is_none() {
+                    return false;
+                }
+                self.payload = Some(payload);
+                self.last_error = None;
+            }
+            Err(err) => {
+                if self.last_error.as_deref() == Some(&err) {
+                    return false;
+                }
+                log::warn!("Plugin '{}' {what}: {err}", self.manifest.id);
+                self.last_error = Some(err);
+            }
+        }
+        true
     }
 }
 
@@ -670,16 +666,14 @@ fn reconcile(cfg: &Config, new_hwnd: Option<isize>) {
     if let Some(h) = join_handle {
         let _ = h.join();
     }
-    if hwnd_to_notify != 0 {
-        post_updated(hwnd_to_notify);
-    }
+    post_updated(hwnd_to_notify);
 }
 
 fn coordinator_loop() {
     let eng = engine();
     loop {
         let mut due_polls: Vec<(String, Vec<String>, PathBuf, Duration, u64)> = Vec::new();
-        let mut due_files: Vec<(String, PluginManifest, PathBuf, Option<SystemTime>, bool, u64)> =
+        let mut due_files: Vec<(PluginManifest, PathBuf, Option<SystemTime>, bool, u64)> =
             Vec::new();
 
         {
@@ -726,7 +720,6 @@ fn coordinator_loop() {
                             p.force_check = false;
                             p.next_due = now + file_check_interval(&p.manifest);
                             due_files.push((
-                                p.manifest.id.clone(),
                                 p.manifest.clone(),
                                 p.dir.clone(),
                                 p.last_mtime,
@@ -759,8 +752,8 @@ fn coordinator_loop() {
         }
 
         // File checks are cheap metadata probes — handle directly on coordinator thread.
-        for (id, manifest, dir, last_mtime, force, generation) in due_files {
-            check_file_plugin(&id, &manifest, &dir, last_mtime, force, generation);
+        for (manifest, dir, last_mtime, force, generation) in due_files {
+            check_file_plugin(&manifest, &dir, last_mtime, force, generation);
         }
 
         // Spawn bounded short-lived worker per due poll command so slow plugins never block others.
@@ -783,19 +776,19 @@ fn coordinator_loop() {
 }
 
 fn check_file_plugin(
-    id: &str,
     manifest: &PluginManifest,
     dir: &Path,
     last_mtime: Option<SystemTime>,
     force: bool,
     generation: u64,
 ) {
+    let id = manifest.id.as_str();
     let Some(path) = resolve_state_file(manifest, dir) else {
         apply_file_result(
             id,
             generation,
             None,
-            Some(Err("Invalid stateFile path".to_string())),
+            Err("Invalid stateFile path".to_string()),
         );
         return;
     };
@@ -808,7 +801,7 @@ fn check_file_plugin(
                     id,
                     generation,
                     None,
-                    Some(Err(format!("State file unavailable: {e}"))),
+                    Err(format!("State file unavailable: {e}")),
                 );
             }
             return;
@@ -823,14 +816,14 @@ fn check_file_plugin(
     let parsed = read_file_bounded(&path, MAX_OUTPUT_BYTES).and_then(|bytes| {
         serde_json::from_slice::<PluginPayload>(&bytes).map_err(|e| format!("invalid JSON: {e}"))
     });
-    apply_file_result(id, generation, mtime, Some(parsed));
+    apply_file_result(id, generation, mtime, parsed);
 }
 
 fn apply_file_result(
     id: &str,
     generation: u64,
     mtime: Option<SystemTime>,
-    outcome: Option<Result<PluginPayload, String>>,
+    result: Result<PluginPayload, String>,
 ) {
     let hwnd_to_notify = {
         let Ok(mut state) = engine().state.lock() else {
@@ -842,38 +835,16 @@ fn apply_file_result(
         let Some(p) = state.plugins.iter_mut().find(|p| p.manifest.id == id) else {
             return;
         };
-        let mut changed = false;
         if let Some(m) = mtime {
             p.last_mtime = Some(m);
         }
-        if let Some(res) = outcome {
-            match res {
-                Ok(payload) => {
-                    if p.payload.as_ref() != Some(&payload) || p.last_error.is_some() {
-                        p.payload = Some(payload);
-                        p.last_error = None;
-                        changed = true;
-                    }
-                }
-                Err(err) => {
-                    if p.last_error.as_deref() != Some(&err) {
-                        log::warn!("Plugin '{id}' file error: {err}");
-                        p.last_error = Some(err);
-                        changed = true;
-                    }
-                }
-            }
+        if !p.set_result(result, "file error") {
+            return;
         }
-        if changed {
-            state.core_hwnd
-        } else {
-            0
-        }
+        state.core_hwnd
     };
 
-    if hwnd_to_notify != 0 {
-        post_updated(hwnd_to_notify);
-    }
+    post_updated(hwnd_to_notify);
 }
 
 fn apply_poll_result(id: &str, generation: u64, result: Result<PluginPayload, String>) {
@@ -889,34 +860,15 @@ fn apply_poll_result(id: &str, generation: u64, result: Result<PluginPayload, St
             return;
         };
         p.in_flight = false;
-        let mut changed = false;
-        match result {
-            Ok(payload) => {
-                if p.payload.as_ref() != Some(&payload) || p.last_error.is_some() {
-                    p.payload = Some(payload);
-                    p.last_error = None;
-                    changed = true;
-                }
-            }
-            Err(err) => {
-                if p.last_error.as_deref() != Some(&err) {
-                    log::warn!("Plugin '{id}' error: {err}");
-                    p.last_error = Some(err);
-                    changed = true;
-                }
-            }
-        }
+        let changed = p.set_result(result, "error");
         eng.cvar.notify_all();
-        if changed {
-            state.core_hwnd
-        } else {
-            0
+        if !changed {
+            return;
         }
+        state.core_hwnd
     };
 
-    if hwnd_to_notify != 0 {
-        post_updated(hwnd_to_notify);
-    }
+    post_updated(hwnd_to_notify);
 }
 
 fn run_command_bounded(cmd: &[String], dir: &Path, timeout: Duration) -> Result<Vec<u8>, String> {
@@ -1030,11 +982,7 @@ pub fn draw_plugin_icon(
         dx,
         dy,
         icon_pm.as_ref(),
-        &PixmapPaint {
-            opacity: 1.0,
-            blend_mode: BlendMode::SourceOver,
-            quality: FilterQuality::Nearest,
-        },
+        &PixmapPaint::default(),
         Transform::identity(),
         None,
     );
@@ -1058,6 +1006,24 @@ fn is_builtin_icon(name: &str) -> bool {
             | "bolt"
             | "globe"
     )
+}
+
+/// Open arc between two angles in degrees.
+fn arc(cx: f32, cy: f32, r: f32, start_deg: f32, end_deg: f32) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    let steps = 28;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let rad = (start_deg + (end_deg - start_deg) * t).to_radians();
+        let px = cx + rad.cos() * r;
+        let py = cy + rad.sin() * r;
+        if i == 0 {
+            pb.move_to(px, py);
+        } else {
+            pb.line_to(px, py);
+        }
+    }
+    pb.finish()
 }
 
 fn draw_builtin_vector(pm: &mut Pixmap, name: &str, color: Color) {
@@ -1194,25 +1160,10 @@ fn draw_builtin_vector(pm: &mut Pixmap, name: &str, color: Color) {
             let cx = s * 0.5;
             let cy = s * 0.5;
             let r = s * 0.34;
-            let mut pb = PathBuilder::new();
-            let steps = 28;
-            let start_deg = -45.0_f32;
-            let end_deg = 250.0_f32;
-            for i in 0..=steps {
-                let t = i as f32 / steps as f32;
-                let rad = (start_deg + (end_deg - start_deg) * t).to_radians();
-                let px = cx + rad.cos() * r;
-                let py = cy + rad.sin() * r;
-                if i == 0 {
-                    pb.move_to(px, py);
-                } else {
-                    pb.line_to(px, py);
-                }
-            }
-            if let Some(p) = pb.finish() {
+            if let Some(p) = arc(cx, cy, r, -45.0, 250.0) {
                 stroke_path_round(pm, &p, color, stroke);
             }
-            // Arrowhead at end_deg (-110 deg ≈ top-left pointing clockwise toward top)
+            // Arrowhead at the arc end (-110 deg ≈ top-left pointing clockwise toward top)
             let mut ah = PathBuilder::new();
             ah.move_to(s * 0.60, s * 0.10);
             ah.line_to(s * 0.82, s * 0.28);
@@ -1247,22 +1198,7 @@ fn draw_builtin_vector(pm: &mut Pixmap, name: &str, color: Color) {
             let cx = s * 0.5;
             let cy = s * 0.53;
             let r = s * 0.34;
-            let mut pb = PathBuilder::new();
-            let steps = 28;
-            let start_deg = -55.0_f32;
-            let end_deg = 235.0_f32;
-            for i in 0..=steps {
-                let t = i as f32 / steps as f32;
-                let rad = (start_deg + (end_deg - start_deg) * t).to_radians();
-                let px = cx + rad.cos() * r;
-                let py = cy + rad.sin() * r;
-                if i == 0 {
-                    pb.move_to(px, py);
-                } else {
-                    pb.line_to(px, py);
-                }
-            }
-            if let Some(p) = pb.finish() {
+            if let Some(p) = arc(cx, cy, r, -55.0, 235.0) {
                 stroke_path_round(pm, &p, color, stroke);
             }
             let mut bar = PathBuilder::new();

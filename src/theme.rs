@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 use tiny_skia::{Color, Pixmap};
 use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::HANDLE;
@@ -14,10 +15,10 @@ use windows::Win32::System::Registry::{
     REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SPI_GETDESKWALLPAPER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub is_dark: bool,
@@ -65,15 +66,12 @@ pub fn transparency_enabled() -> bool {
 
 /// Whether "Animation effects" is on in Windows Settings.
 pub fn animations_enabled() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    };
     let mut on = windows::Win32::Foundation::BOOL(1);
     let read = unsafe {
         SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,
             0,
-            Some(&mut on as *mut _ as *mut core::ffi::c_void),
+            Some(&mut on as *mut _ as *mut c_void),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
     };
@@ -319,6 +317,12 @@ fn newest_cached_wallpaper() -> Option<String> {
     best.map(|(_, p)| p)
 }
 
+/// Everything the wallpaper answer depends on: the image, when it changed, the screen and the fit.
+type WallpaperKey = (String, SystemTime, i32, i32, bool);
+
+/// The last answer, since asking Windows for the thumbnail takes tens of milliseconds.
+static LAST_WALLPAPER: Mutex<Option<(WallpaperKey, bool)>> = Mutex::new(None);
+
 /// Samples the visible top strip of the current desktop wallpaper (or solid desktop color)
 /// and returns `Some(true)` if dark, `Some(false)` if bright, or `None` if unavailable.
 pub fn wallpaper_top_is_dark(mon_w: i32, mon_h: i32) -> Option<bool> {
@@ -346,14 +350,24 @@ pub fn wallpaper_top_is_dark(mon_w: i32, mon_h: i32) -> Option<bool> {
         return Some(rgb_luminance(r, g, b) < 0.54);
     }
 
-    let mut preview = crate::gfx::icons::load_image_preview(&path, 160);
-    if preview.is_none() && Path::new(&path).extension().is_none() {
-        if let Some(cached) = newest_cached_wallpaper() {
-            preview = crate::gfx::icons::load_image_preview(&cached, 160);
-        }
+    let fill = read_wallpaper_style_is_fill();
+    // Without an extension Windows may have no thumbnail, and its cached copy stands in.
+    let stand_in = Path::new(&path).extension().is_none().then(newest_cached_wallpaper).flatten();
+    let changed = |p: &String| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let key = changed(&path)
+        .max(stand_in.as_ref().and_then(changed))
+        .map(|time| (path.clone(), time, mon_w, mon_h, fill));
+    // Loading a thumbnail can run other window messages, so the lock is never held across it.
+    let last = || LAST_WALLPAPER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, dark)) = last().as_ref().filter(|(k, _)| Some(k) == key.as_ref()) {
+        return Some(*dark);
     }
 
-    preview.map(|pm| is_top_strip_dark(&pm, mon_w, mon_h, read_wallpaper_style_is_fill()))
+    let preview = crate::gfx::icons::load_image_preview(&path, 160)
+        .or_else(|| crate::gfx::icons::load_image_preview(&stand_in?, 160))?;
+    let dark = is_top_strip_dark(&preview, mon_w, mon_h, fill);
+    *last() = key.map(|k| (k, dark));
+    Some(dark)
 }
 
 #[cfg(test)]

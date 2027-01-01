@@ -1,12 +1,12 @@
-use crate::msg::{INJECT_MAGIC, WM_APP_SYSCTRL_UPDATED};
+use crate::msg::WM_APP_SYSCTRL_UPDATED;
 use std::collections::HashMap;
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{w, BSTR, GUID, HRESULT, IUnknown, Interface, PCSTR, PCWSTR, VARIANT};
 use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothDevice};
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
@@ -67,8 +67,7 @@ use windows::Win32::NetworkManagement::WiFi::{
     WlanSetProfile, DOT11_AUTH_ALGORITHM, DOT11_AUTH_ALGO_80211_OPEN, DOT11_AUTH_ALGO_OWE,
     DOT11_AUTH_ALGO_RSNA, DOT11_AUTH_ALGO_RSNA_PSK, DOT11_AUTH_ALGO_WPA, DOT11_AUTH_ALGO_WPA3,
     DOT11_AUTH_ALGO_WPA3_ENT, DOT11_AUTH_ALGO_WPA3_SAE, DOT11_AUTH_ALGO_WPA_PSK, DOT11_BSS_TYPE,
-    DOT11_CIPHER_ALGORITHM, DOT11_CIPHER_ALGO_CCMP, DOT11_CIPHER_ALGO_CCMP_256,
-    DOT11_CIPHER_ALGO_GCMP, DOT11_CIPHER_ALGO_GCMP_256, DOT11_CIPHER_ALGO_TKIP, DOT11_SSID,
+    DOT11_CIPHER_ALGORITHM, DOT11_CIPHER_ALGO_TKIP, DOT11_SSID,
     WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
     WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES, WLAN_AVAILABLE_NETWORK_LIST,
     WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
@@ -88,8 +87,9 @@ use windows::Win32::System::Power::{
     BatteryInformation, BatteryManufactureDate, BatteryTemperature, GetSystemPowerStatus,
     BATTERY_CAPACITY_RELATIVE, BATTERY_CHARGING, BATTERY_CRITICAL, BATTERY_DISCHARGING,
     BATTERY_INFORMATION, BATTERY_MANUFACTURE_DATE, BATTERY_POWER_ON_LINE,
-    BATTERY_QUERY_INFORMATION, BATTERY_STATUS, BATTERY_SYSTEM_BATTERY, BATTERY_TAG_INVALID,
-    BATTERY_UNKNOWN_CAPACITY, BATTERY_UNKNOWN_RATE, BATTERY_UNKNOWN_VOLTAGE, BATTERY_WAIT_STATUS,
+    BATTERY_QUERY_INFORMATION, BATTERY_QUERY_INFORMATION_LEVEL, BATTERY_STATUS,
+    BATTERY_SYSTEM_BATTERY, BATTERY_TAG_INVALID,
+    BATTERY_UNKNOWN_CAPACITY, BATTERY_UNKNOWN_RATE, BATTERY_WAIT_STATUS,
     GUID_DEVICE_BATTERY, IOCTL_BATTERY_QUERY_INFORMATION, IOCTL_BATTERY_QUERY_STATUS,
     IOCTL_BATTERY_QUERY_TAG, SYSTEM_POWER_STATUS,
 };
@@ -104,7 +104,6 @@ use windows::Win32::System::Wmi::{
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
     VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -159,7 +158,7 @@ pub enum WifiSecurity {
     Unsupported,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WifiNetwork {
     pub ssid: String,
     pub signal: u8,
@@ -186,7 +185,7 @@ pub enum BtDeviceKind {
     Generic,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BtDevice {
     pub name: String,
     pub connected: bool,
@@ -209,7 +208,6 @@ pub struct BatteryDetails {
     pub temperature_c: Option<f32>,
     /// Signed milliwatts: > 0 charging, < 0 discharging, 0 idle
     pub rate_mw: Option<i32>,
-    pub voltage_mv: Option<u32>,
     pub power_online: bool,
     pub charging: bool,
     pub discharging: bool,
@@ -244,17 +242,15 @@ pub struct MediaSessionInfo {
     pub is_current: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MediaArtwork {
     pub width: u32,
     pub height: u32,
     pub rgba: std::sync::Arc<Vec<u8>>, // premultiplied RGBA8, max 128x128
-    #[allow(dead_code)]
-    pub accent_rgb: [u8; 3],           // dominant vibrant RGB accent
     pub gen: u64,                      // monotonic ID when artwork changes
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SystemSnapshot {
     pub wifi_available: bool,
     pub wifi_on: bool,
@@ -424,14 +420,26 @@ fn read_media_prefs() -> MediaPrefs {
         })
 }
 
-static SNAPSHOT: OnceLock<Arc<Mutex<SystemSnapshot>>> = OnceLock::new();
+static SNAPSHOT: OnceLock<Mutex<SystemSnapshot>> = OnceLock::new();
 static CMD_TX: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
 static WORKER: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static WIFI_CONNECT_GEN: AtomicU64 = AtomicU64::new(0);
 static BT_ACTION_GEN: AtomicU64 = AtomicU64::new(0);
+/// The UI wrote to the snapshot ahead of the worker, so the next refresh must reach it either way.
+static UI_EDITED: AtomicBool = AtomicBool::new(false);
+static POWER_EDITS: AtomicU64 = AtomicU64::new(0);
+/// Bumped before every post, so the UI looks the default audio device up again.
+static AUDIO_GEN: AtomicU64 = AtomicU64::new(0);
 
-fn snap_arc() -> &'static Arc<Mutex<SystemSnapshot>> {
-    SNAPSHOT.get_or_init(|| Arc::new(Mutex::new(SystemSnapshot::default())))
+fn snap_arc() -> &'static Mutex<SystemSnapshot> {
+    SNAPSHOT.get_or_init(|| Mutex::new(SystemSnapshot::default()))
+}
+
+/// The snapshot, locked for a change made by the UI.
+fn ui_snap() -> LockResult<MutexGuard<'static, SystemSnapshot>> {
+    let guard = snap_arc().lock();
+    UI_EDITED.store(true, Ordering::Release);
+    guard
 }
 
 fn send_cmd(cmd: Cmd) {
@@ -443,25 +451,6 @@ fn send_cmd(cmd: Cmd) {
 }
 
 pub fn init(core_hwnd: HWND) {
-    let (vol, muted, dev) = read_volume();
-    let audio_devs = enumerate_audio_devices();
-    let dark = read_dark_mode();
-    let pmode = read_power_mode();
-    let (bat_present, bat_pct, bat_chg, bat_rem) = read_battery();
-
-    if let Ok(mut s) = snap_arc().lock() {
-        s.volume = vol;
-        s.muted = muted;
-        s.audio_device = dev;
-        s.audio_devices = audio_devs;
-        s.dark_mode = dark;
-        s.power_mode = pmode;
-        s.battery_present = bat_present;
-        s.battery_pct = bat_pct;
-        s.battery_charging = bat_chg;
-        s.battery_remaining_secs = bat_rem;
-    }
-
     let (tx, rx) = mpsc::channel::<Cmd>();
     if let Ok(mut g) = CMD_TX.lock() {
         *g = Some(tx.clone());
@@ -494,14 +483,16 @@ pub fn shutdown() {
 }
 
 pub fn snapshot() -> SystemSnapshot {
+    snapshot_with(read_volume())
+}
+
+fn snapshot_with((vol, muted, dev): (f32, bool, String)) -> SystemSnapshot {
     let mut s = snap_arc()
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
 
-    let (vol, muted, dev) = read_volume();
     let dark = read_dark_mode();
-    let pmode = read_power_mode();
     let (bat_present, bat_pct, bat_chg, bat_rem) = read_battery();
     s.volume = vol;
     s.muted = muted;
@@ -509,7 +500,6 @@ pub fn snapshot() -> SystemSnapshot {
         s.audio_device = dev;
     }
     s.dark_mode = dark;
-    s.power_mode = pmode;
     s.battery_present = bat_present;
     s.battery_pct = bat_pct;
     s.battery_charging = bat_chg;
@@ -523,7 +513,7 @@ pub fn request_refresh_all() {
 
 pub fn request_wifi_refresh(trigger_scan: bool) {
     if trigger_scan {
-        if let Ok(mut s) = snap_arc().lock() {
+        if let Ok(mut s) = ui_snap() {
             s.wifi_scanning = true;
         }
     }
@@ -544,7 +534,7 @@ pub fn request_battery_refresh() {
 
 pub fn set_brightness(pct: u8) {
     let clamped = pct.min(100);
-    if let Ok(mut s) = snap_arc().lock() {
+    if let Ok(mut s) = ui_snap() {
         s.brightness = clamped;
     }
     send_cmd(Cmd::SetBrightness(clamped));
@@ -554,7 +544,7 @@ pub fn set_wifi_radio(on: bool) {
     if !on {
         WIFI_CONNECT_GEN.fetch_add(1, Ordering::AcqRel);
     }
-    if let Ok(mut s) = snap_arc().lock() {
+    if let Ok(mut s) = ui_snap() {
         s.wifi_on = on;
         if !on {
             s.wifi_connecting_ssid = None;
@@ -568,7 +558,7 @@ pub fn set_bt_radio(on: bool) {
     if !on {
         BT_ACTION_GEN.fetch_add(1, Ordering::AcqRel);
     }
-    if let Ok(mut s) = snap_arc().lock() {
+    if let Ok(mut s) = ui_snap() {
         s.bt_on = on;
         if !on {
             s.bt_busy_addr = None;
@@ -578,14 +568,14 @@ pub fn set_bt_radio(on: bool) {
 }
 
 pub fn clear_wifi_error() {
-    if let Ok(mut s) = snap_arc().lock() {
+    if let Ok(mut s) = ui_snap() {
         s.wifi_error = None;
     }
 }
 
 pub fn connect_wifi(ssid: String) {
     let gen = WIFI_CONNECT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    if let Ok(mut s) = snap_arc().lock() {
+    if let Ok(mut s) = ui_snap() {
         s.wifi_connecting_ssid = Some(ssid.clone());
         s.wifi_error = None;
     }
@@ -599,7 +589,7 @@ pub fn connect_wifi_with_password(
     cipher: WifiCipherKind,
 ) {
     let gen = WIFI_CONNECT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    if let Ok(mut s) = snap_arc().lock() {
+    if let Ok(mut s) = ui_snap() {
         s.wifi_connecting_ssid = Some(ssid.clone());
         s.wifi_error = None;
     }
@@ -614,7 +604,7 @@ pub fn connect_wifi_with_password(
 
 pub fn disconnect_wifi() {
     WIFI_CONNECT_GEN.fetch_add(1, Ordering::AcqRel);
-    if let Ok(mut s) = snap_arc().lock() {
+    if let Ok(mut s) = ui_snap() {
         s.wifi_connecting_ssid = None;
         s.wifi_error = None;
     }
@@ -623,7 +613,7 @@ pub fn disconnect_wifi() {
 
 pub fn toggle_bt_device(address: u64, name: String, currently_connected: bool) {
     let gen = BT_ACTION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    if let Ok(mut s) = snap_arc().lock() {
+    if let Ok(mut s) = ui_snap() {
         s.bt_busy_addr = Some(address);
         s.bt_busy_connecting = !currently_connected;
     }
@@ -659,7 +649,7 @@ pub fn set_media_source(app_id: Option<String>) {
     if let Ok(mut prefs) = MEDIA_PREFS.lock() {
         prefs.selected_source = normalized.clone();
     }
-    if let Ok(mut s) = snap_arc().lock() {
+    if let Ok(mut s) = ui_snap() {
         s.media_selected_source = normalized;
     }
     send_cmd(Cmd::RefreshMedia);
@@ -668,6 +658,9 @@ pub fn set_media_source(app_id: Option<String>) {
 pub fn set_media_preferences(preferred_player: String, include_other_players: bool) {
     let pref = preferred_player.trim().to_string();
     if let Ok(mut prefs) = MEDIA_PREFS.lock() {
+        if prefs.preferred_player == pref && prefs.include_other_players == include_other_players {
+            return;
+        }
         prefs.preferred_player = pref;
         prefs.include_other_players = include_other_players;
     }
@@ -679,6 +672,7 @@ pub fn media_toggle_shuffle() {
 }
 
 fn clear_audio_meter() {
+    ENDPOINT.with(|c| *c.borrow_mut() = None);
     AUDIO_METER.with(|cell| {
         *cell.borrow_mut() = None;
     });
@@ -686,7 +680,19 @@ fn clear_audio_meter() {
 
 thread_local! {
     static AUDIO_METER: std::cell::RefCell<Option<IAudioMeterInformation>> =
-        std::cell::RefCell::new(None);
+        const { std::cell::RefCell::new(None) };
+}
+
+struct CachedEndpoint {
+    since: Instant,
+    gen: u64,
+    volume: IAudioEndpointVolume,
+    name: String,
+}
+
+thread_local! {
+    static ENDPOINT: std::cell::RefCell<Option<CachedEndpoint>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn acquire_audio_meter() -> Option<IAudioMeterInformation> {
@@ -830,7 +836,7 @@ fn enumerate_audio_devices() -> Vec<AudioDevice> {
 
 fn refresh_audio_devices() {
     let devs = enumerate_audio_devices();
-    let (vol, muted, dev) = read_volume();
+    let (vol, muted, dev) = volume_of(endpoint_volume_and_name());
     if let Ok(mut s) = snap_arc().lock() {
         s.audio_devices = devs;
         s.volume = vol;
@@ -875,6 +881,7 @@ pub fn set_default_audio_device(device_id: &str) -> bool {
     if ok {
         clear_audio_meter();
         refresh_audio_devices();
+        UI_EDITED.store(true, Ordering::Release);
     } else {
         log::warn!("SetDefaultEndpoint failed for '{device_id}'");
     }
@@ -892,8 +899,35 @@ fn endpoint_volume_and_name() -> Option<(IAudioEndpointVolume, String)> {
     }
 }
 
+/// Finding the default device takes about 3 ms, so one lookup serves a burst of repaints.
+/// The level and mute state are always read live.
 pub fn read_volume() -> (f32, bool, String) {
-    let Some((ep, name)) = endpoint_volume_and_name() else {
+    const MAX_AGE: Duration = Duration::from_millis(250);
+    let gen = AUDIO_GEN.load(Ordering::Acquire);
+    let cached = ENDPOINT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|e| e.gen == gen && e.since.elapsed() < MAX_AGE)
+            .map(|e| (e.volume.clone(), e.name.clone()))
+    });
+    if let Some((ep, name)) = cached {
+        if unsafe { ep.GetMute() }.is_ok() {
+            return volume_of(Some((ep, name)));
+        }
+    }
+    let found = endpoint_volume_and_name();
+    let next = found.as_ref().map(|(volume, name)| CachedEndpoint {
+        since: Instant::now(),
+        gen,
+        volume: volume.clone(),
+        name: name.clone(),
+    });
+    ENDPOINT.with(|c| *c.borrow_mut() = next);
+    volume_of(found)
+}
+
+fn volume_of(endpoint: Option<(IAudioEndpointVolume, String)>) -> (f32, bool, String) {
+    let Some((ep, name)) = endpoint else {
         return (0.5, false, "Speakers".to_string());
     };
     unsafe {
@@ -918,7 +952,7 @@ pub fn set_volume(level: f32) {
             }
         }
     }
-    if let Ok(mut s) = snap_arc().lock() {
+    if let Ok(mut s) = ui_snap() {
         s.volume = clamped;
         if clamped > 0.0 {
             s.muted = false;
@@ -932,7 +966,7 @@ pub fn set_muted(muted: bool) {
             let _ = ep.SetMute(muted, std::ptr::null());
         }
     }
-    if let Ok(mut s) = snap_arc().lock() {
+    if let Ok(mut s) = ui_snap() {
         s.muted = muted;
     }
 }
@@ -997,15 +1031,14 @@ pub fn toggle_dark_mode() -> bool {
             None,
         );
     }
-    if let Ok(mut s) = snap_arc().lock() {
+    if let Ok(mut s) = ui_snap() {
         s.dark_mode = now_dark;
     }
     now_dark
 }
 
 const GUID_EFFICIENCY: GUID = GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a);
-const GUID_BALANCED_ZERO: GUID = GUID::from_u128(0x00000000_0000_0000_0000_000000000000);
-const GUID_BALANCED_STD: GUID = GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
+const GUID_BALANCED: GUID = GUID::zeroed();
 const GUID_PERFORMANCE: GUID = GUID::from_u128(0xded574b5_45a0_4f42_8737_46345c09c238);
 
 type FnPowerGetEffectiveOverlayScheme = unsafe extern "system" fn(*mut GUID) -> u32;
@@ -1025,19 +1058,20 @@ fn power_fns() -> &'static PowerOverlayFns {
         };
         let get = GetProcAddress(
             hmod,
-            PCSTR(b"PowerGetEffectiveOverlayScheme\0".as_ptr()),
+            PCSTR(c"PowerGetEffectiveOverlayScheme".as_ptr().cast()),
         )
         .map(|p| std::mem::transmute::<_, FnPowerGetEffectiveOverlayScheme>(p));
         let set = GetProcAddress(
             hmod,
-            PCSTR(b"PowerSetActiveOverlayScheme\0".as_ptr()),
+            PCSTR(c"PowerSetActiveOverlayScheme".as_ptr().cast()),
         )
         .map(|p| std::mem::transmute::<_, FnPowerSetActiveOverlayScheme>(p));
         PowerOverlayFns { get, set }
     })
 }
 
-pub fn read_power_mode() -> PowerMode {
+/// Asks Windows, which takes 100 to 600 ms, so only the worker may call it.
+fn read_power_mode() -> PowerMode {
     let Some(get_fn) = power_fns().get else {
         return PowerMode::Balanced;
     };
@@ -1050,31 +1084,31 @@ pub fn read_power_mode() -> PowerMode {
         PowerMode::Efficiency
     } else if guid == GUID_PERFORMANCE {
         PowerMode::Performance
-    } else if guid == GUID_BALANCED_ZERO || guid == GUID_BALANCED_STD {
-        PowerMode::Balanced
     } else {
         PowerMode::Balanced
     }
 }
 
 pub fn set_power_mode(mode: PowerMode) {
+    POWER_EDITS.fetch_add(1, Ordering::AcqRel);
     if let Some(set_fn) = power_fns().set {
         let guid = match mode {
             PowerMode::Efficiency => GUID_EFFICIENCY,
-            PowerMode::Balanced => GUID_BALANCED_ZERO,
+            PowerMode::Balanced => GUID_BALANCED,
             PowerMode::Performance => GUID_PERFORMANCE,
         };
         unsafe {
             let _ = set_fn(&guid);
         }
     }
-    if let Ok(mut s) = snap_arc().lock() {
+    if let Ok(mut s) = ui_snap() {
         s.power_mode = mode;
     }
 }
 
 pub fn cycle_power_mode() -> PowerMode {
-    let next = match read_power_mode() {
+    let current = snap_arc().lock().map(|s| s.power_mode).unwrap_or(PowerMode::Balanced);
+    let next = match current {
         PowerMode::Efficiency => PowerMode::Balanced,
         PowerMode::Balanced => PowerMode::Performance,
         PowerMode::Performance => PowerMode::Efficiency,
@@ -1129,9 +1163,9 @@ fn normalize_rate_mw(raw_rate: i32, power_state: u32) -> Option<i32> {
     }
     let charging = (power_state & BATTERY_CHARGING) != 0;
     let discharging = (power_state & BATTERY_DISCHARGING) != 0;
-    if discharging && !charging && raw_rate > 0 {
-        Some(-raw_rate)
-    } else if charging && !discharging && raw_rate < 0 {
+    let wrong_sign = (discharging && !charging && raw_rate > 0)
+        || (charging && !discharging && raw_rate < 0);
+    if wrong_sign {
         Some(-raw_rate)
     } else {
         Some(raw_rate)
@@ -1168,6 +1202,32 @@ fn compute_charge_pct(current: Option<u32>, full: Option<u32>) -> Option<f32> {
     }
 }
 
+unsafe fn query_battery_info<T: Default>(
+    h: HANDLE,
+    tag: u32,
+    level: BATTERY_QUERY_INFORMATION_LEVEL,
+) -> Option<T> {
+    let query = BATTERY_QUERY_INFORMATION {
+        BatteryTag: tag,
+        InformationLevel: level,
+        AtRate: 0,
+    };
+    let mut out = T::default();
+    let mut bytes: u32 = 0;
+    DeviceIoControl(
+        h,
+        IOCTL_BATTERY_QUERY_INFORMATION,
+        Some(&query as *const BATTERY_QUERY_INFORMATION as *const c_void),
+        std::mem::size_of::<BATTERY_QUERY_INFORMATION>() as u32,
+        Some(&mut out as *mut T as *mut c_void),
+        std::mem::size_of::<T>() as u32,
+        Some(&mut bytes),
+        None,
+    )
+    .is_ok()
+    .then_some(out)
+}
+
 fn query_single_battery(h: HANDLE) -> Option<(BATTERY_INFORMATION, Option<BATTERY_STATUS>, Option<f32>, Option<(u16, u8, u8)>)> {
     unsafe {
         let wait_timeout: u32 = 0;
@@ -1189,26 +1249,7 @@ fn query_single_battery(h: HANDLE) -> Option<(BATTERY_INFORMATION, Option<BATTER
             return None;
         }
 
-        let bqi = BATTERY_QUERY_INFORMATION {
-            BatteryTag: tag,
-            InformationLevel: BatteryInformation,
-            AtRate: 0,
-        };
-        let mut info = BATTERY_INFORMATION::default();
-        if DeviceIoControl(
-            h,
-            IOCTL_BATTERY_QUERY_INFORMATION,
-            Some(&bqi as *const BATTERY_QUERY_INFORMATION as *const c_void),
-            std::mem::size_of::<BATTERY_QUERY_INFORMATION>() as u32,
-            Some(&mut info as *mut BATTERY_INFORMATION as *mut c_void),
-            std::mem::size_of::<BATTERY_INFORMATION>() as u32,
-            Some(&mut bytes),
-            None,
-        )
-        .is_err()
-        {
-            return None;
-        }
+        let info: BATTERY_INFORMATION = query_battery_info(h, tag, BatteryInformation)?;
         if (info.Capabilities & BATTERY_SYSTEM_BATTERY) == 0 {
             return None;
         }
@@ -1235,51 +1276,9 @@ fn query_single_battery(h: HANDLE) -> Option<(BATTERY_INFORMATION, Option<BATTER
             None
         };
 
-        let temp_qi = BATTERY_QUERY_INFORMATION {
-            BatteryTag: tag,
-            InformationLevel: BatteryTemperature,
-            AtRate: 0,
-        };
-        let mut raw_temp: u32 = 0;
-        let temp_c = if DeviceIoControl(
-            h,
-            IOCTL_BATTERY_QUERY_INFORMATION,
-            Some(&temp_qi as *const BATTERY_QUERY_INFORMATION as *const c_void),
-            std::mem::size_of::<BATTERY_QUERY_INFORMATION>() as u32,
-            Some(&mut raw_temp as *mut u32 as *mut c_void),
-            std::mem::size_of::<u32>() as u32,
-            Some(&mut bytes),
-            None,
-        )
-        .is_ok()
-        {
-            parse_temperature_dk(raw_temp)
-        } else {
-            None
-        };
-
-        let mfg_qi = BATTERY_QUERY_INFORMATION {
-            BatteryTag: tag,
-            InformationLevel: BatteryManufactureDate,
-            AtRate: 0,
-        };
-        let mut raw_mfg = BATTERY_MANUFACTURE_DATE::default();
-        let mfg_date = if DeviceIoControl(
-            h,
-            IOCTL_BATTERY_QUERY_INFORMATION,
-            Some(&mfg_qi as *const BATTERY_QUERY_INFORMATION as *const c_void),
-            std::mem::size_of::<BATTERY_QUERY_INFORMATION>() as u32,
-            Some(&mut raw_mfg as *mut BATTERY_MANUFACTURE_DATE as *mut c_void),
-            std::mem::size_of::<BATTERY_MANUFACTURE_DATE>() as u32,
-            Some(&mut bytes),
-            None,
-        )
-        .is_ok()
-        {
-            parse_manufacture_date(raw_mfg)
-        } else {
-            None
-        };
+        let temp_c = query_battery_info(h, tag, BatteryTemperature).and_then(parse_temperature_dk);
+        let mfg_date =
+            query_battery_info(h, tag, BatteryManufactureDate).and_then(parse_manufacture_date);
 
         Some((info, status_opt, temp_c, mfg_date))
     }
@@ -1337,8 +1336,7 @@ pub fn read_battery_details() -> BatteryDetails {
             continue;
         }
 
-        let word_len = (req_size as usize + 3) / 4;
-        let mut buf = vec![0u32; word_len];
+        let mut buf = vec![0u32; (req_size as usize).div_ceil(4)];
         let detail_ptr = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
         unsafe {
             (*detail_ptr).cbSize = min_size;
@@ -1419,9 +1417,6 @@ pub fn read_battery_details() -> BatteryDetails {
                 current_sum += st.Capacity as u64;
                 has_current = true;
             }
-            if st.Voltage != 0 && st.Voltage != BATTERY_UNKNOWN_VOLTAGE && details.voltage_mv.is_none() {
-                details.voltage_mv = Some(st.Voltage);
-            }
             if let Some(r) = normalize_rate_mw(st.Rate, st.PowerState) {
                 rate_sum += r as i64;
                 has_rate = true;
@@ -1452,6 +1447,17 @@ pub fn read_battery_details() -> BatteryDetails {
     details
 }
 
+fn refresh_power_mode() {
+    let edits = POWER_EDITS.load(Ordering::Acquire);
+    let mode = read_power_mode();
+    if let Ok(mut s) = snap_arc().lock() {
+        // The user picked another mode while Windows was answering.
+        if POWER_EDITS.load(Ordering::Acquire) == edits {
+            s.power_mode = mode;
+        }
+    }
+}
+
 fn refresh_battery_details() {
     let det = read_battery_details();
     if let Ok(mut s) = snap_arc().lock() {
@@ -1469,11 +1475,22 @@ fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
     }
 
     let mut media_watcher = MediaWatcher::new(tx.clone());
+    let mut ui = Notifier { core_raw, posted: None };
+    // A command taken off the queue while merging, still to be run.
+    let mut pending: Option<Cmd> = None;
+    // Loading the audio libraries is slow, so start before the menu bar needs them.
+    refresh_audio_devices();
 
-    while let Ok(cmd) = rx.recv() {
+    while let Some(cmd) = pending.take().or_else(|| rx.recv().ok()) {
         match cmd {
             Cmd::Shutdown => break,
             Cmd::RefreshAll => {
+                coalesce(&rx, &mut pending, |c| {
+                    matches!(
+                        c,
+                        Cmd::RefreshAll | Cmd::RefreshAudio | Cmd::RefreshBattery | Cmd::RefreshMedia
+                    )
+                });
                 refresh_battery_details();
                 refresh_radios();
                 refresh_wifi(false, &tx);
@@ -1481,79 +1498,58 @@ fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
                 refresh_audio_devices();
                 refresh_brightness();
                 media_watcher.refresh();
-                notify_core(core_raw);
+                ui.notify(false);
+                refresh_power_mode();
+                ui.notify(false);
             }
             Cmd::RefreshWifi(scan) => {
                 refresh_radios();
                 refresh_wifi(scan, &tx);
-                notify_core(core_raw);
+                ui.notify(false);
             }
             Cmd::RefreshBt => {
                 refresh_radios();
                 refresh_bluetooth();
-                notify_core(core_raw);
+                ui.notify(false);
             }
             Cmd::RefreshAudio => {
                 refresh_audio_devices();
-                notify_core(core_raw);
+                ui.notify(false);
             }
             Cmd::RefreshBattery => {
+                coalesce(&rx, &mut pending, |c| matches!(c, Cmd::RefreshBattery));
                 refresh_battery_details();
-                notify_core(core_raw);
+                ui.notify(false);
+                refresh_power_mode();
+                ui.notify(false);
             }
             Cmd::RefreshMedia => {
-                let mut extra_shutdown = false;
-                while let Ok(next) = rx.try_recv() {
-                    match next {
-                        Cmd::RefreshMedia => {}
-                        Cmd::Shutdown => {
-                            extra_shutdown = true;
-                            break;
-                        }
-                        other => {
-                            let _ = tx.send(other);
-                            break;
-                        }
-                    }
-                }
+                coalesce(&rx, &mut pending, |c| matches!(c, Cmd::RefreshMedia));
                 media_watcher.refresh();
-                notify_core(core_raw);
-                if extra_shutdown {
-                    break;
-                }
+                ui.notify(false);
             }
             Cmd::SetBrightness(mut pct) => {
                 // Coalesce rapid slider updates
-                let mut extra_shutdown = false;
-                while let Ok(next) = rx.try_recv() {
-                    match next {
-                        Cmd::SetBrightness(p) => pct = p,
-                        Cmd::Shutdown => {
-                            extra_shutdown = true;
-                            break;
-                        }
-                        other => {
-                            let _ = tx.send(other);
-                            break;
-                        }
+                coalesce(&rx, &mut pending, |c| match c {
+                    Cmd::SetBrightness(p) => {
+                        pct = *p;
+                        true
                     }
-                }
+                    _ => false,
+                });
                 apply_brightness(pct);
-                if extra_shutdown {
-                    break;
-                }
             }
             Cmd::SetWifiRadio(on) => {
                 set_winrt_radio(RadioKind::WiFi, on);
                 refresh_radios();
                 refresh_wifi(false, &tx);
-                notify_core(core_raw);
+                ui.notify(true);
             }
             Cmd::SetBtRadio(on) => {
                 set_winrt_radio(RadioKind::Bluetooth, on);
                 refresh_radios();
                 refresh_bluetooth();
-                notify_core(core_raw);
+                ui.notify(true);
             }
             Cmd::ConnectWifi(ssid, gen) => {
                 if WIFI_CONNECT_GEN.load(Ordering::Acquire) != gen {
@@ -1570,7 +1566,7 @@ fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
                             }
                         }
                         refresh_wifi(false, &tx);
-                        notify_core(core_raw);
+                        ui.notify(true);
                     }
                 }
             }
@@ -1596,7 +1592,7 @@ fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
                             }
                         }
                         refresh_wifi(false, &tx);
-                        notify_core(core_raw);
+                        ui.notify(true);
                     }
                 }
             }
@@ -1631,13 +1627,13 @@ fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
                         }
                     }
                 }
-                notify_core(core_raw);
+                ui.notify(true);
             }
             Cmd::DisconnectWifi => {
                 wlan_disconnect();
                 thread::sleep(Duration::from_millis(300));
                 refresh_wifi(false, &tx);
-                notify_core(core_raw);
+                ui.notify(true);
             }
             Cmd::ToggleBtDevice {
                 address,
@@ -1692,7 +1688,7 @@ fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
                             let _ = tx_watch.send(Cmd::FinishBtAction(gen));
                         }
                     });
-                notify_core(core_raw);
+                ui.notify(true);
             }
             Cmd::FinishBtAction(gen) => {
                 refresh_bluetooth();
@@ -1702,40 +1698,80 @@ fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
                         s.bt_busy_addr = None;
                     }
                 }
-                notify_core(core_raw);
+                ui.notify(true);
             }
             Cmd::MediaAction(act) => {
                 media_watcher.perform_action(act);
                 thread::sleep(Duration::from_millis(120));
                 media_watcher.refresh();
-                notify_core(core_raw);
+                ui.notify(true);
             }
             Cmd::MediaSeek(position_secs) => {
                 media_watcher.seek(position_secs);
                 media_watcher.refresh();
-                notify_core(core_raw);
+                ui.notify(true);
             }
             Cmd::MediaToggleShuffle => {
                 media_watcher.toggle_shuffle();
                 media_watcher.refresh();
-                notify_core(core_raw);
+                ui.notify(true);
             }
         }
     }
 
     media_watcher.detach_all();
+    drop(media_watcher);
     unsafe {
         RoUninitialize();
     }
 }
 
-fn notify_core(core_raw: isize) {
-    if core_raw != 0 {
-        let hwnd = HWND(core_raw as *mut c_void);
-        unsafe {
-            let _ = PostMessageW(hwnd, WM_APP_SYSCTRL_UPDATED, WPARAM(0), LPARAM(0));
+/// Drops queued commands that `same` accepts. The first other one goes to `pending`, not back to
+/// the queue, so commands keep their order.
+fn coalesce(rx: &Receiver<Cmd>, pending: &mut Option<Cmd>, mut same: impl FnMut(&Cmd) -> bool) {
+    while pending.is_none() {
+        match rx.try_recv() {
+            Ok(c) if same(&c) => {}
+            Ok(c) => *pending = Some(c),
+            Err(_) => break,
         }
     }
+}
+
+/// Tells the UI to repaint, but only when it would show something new.
+struct Notifier {
+    core_raw: isize,
+    posted: Option<(SystemSnapshot, Instant)>,
+}
+
+impl Notifier {
+    fn notify(&mut self, force: bool) {
+        // A window that was busy can miss a post, so repeat it now and then.
+        const REPEAT: Duration = Duration::from_secs(30);
+        // Clear the flag before reading: an edit made in between then posts again next time.
+        let edited = UI_EDITED.swap(false, Ordering::AcqRel);
+        let now = visible_state(snapshot_with(volume_of(endpoint_volume_and_name())));
+        let shown = self.posted.as_ref().is_some_and(|(s, at)| *s == now && at.elapsed() < REPEAT);
+        if shown && !force && !edited {
+            return;
+        }
+        self.posted = Some((now, Instant::now()));
+        AUDIO_GEN.fetch_add(1, Ordering::AcqRel);
+        if self.core_raw != 0 {
+            let hwnd = HWND(self.core_raw as *mut c_void);
+            if unsafe { PostMessageW(hwnd, WM_APP_SYSCTRL_UPDATED, WPARAM(0), LPARAM(0)) }.is_err() {
+                self.posted = None;
+            }
+        }
+    }
+}
+
+/// The refresh time only moves the progress bar while media plays.
+fn visible_state(mut s: SystemSnapshot) -> SystemSnapshot {
+    if !s.media_playing {
+        s.media_timeline_updated_ms = 0;
+    }
+    s
 }
 
 fn spawn_wifi_connect_watch(tx_watch: Sender<Cmd>, ssid: String, gen: u64, temp_profile: bool) {
@@ -1854,12 +1890,6 @@ fn ssid_to_string(len: u32, raw: &[u8; 32]) -> String {
 fn map_cipher(cipher: DOT11_CIPHER_ALGORITHM) -> WifiCipherKind {
     if cipher == DOT11_CIPHER_ALGO_TKIP {
         WifiCipherKind::Tkip
-    } else if cipher == DOT11_CIPHER_ALGO_CCMP
-        || cipher == DOT11_CIPHER_ALGO_CCMP_256
-        || cipher == DOT11_CIPHER_ALGO_GCMP
-        || cipher == DOT11_CIPHER_ALGO_GCMP_256
-    {
-        WifiCipherKind::Aes
     } else {
         WifiCipherKind::Aes
     }
@@ -2473,8 +2503,8 @@ fn wlan_connect_with_password(
     }
 }
 
-fn wlan_delete_profile(ssid: &str) {
-    let ssid_w: Vec<u16> = OsStr::new(ssid).encode_wide().chain(Some(0)).collect();
+/// Runs `f` on the active Wi-Fi interface, if there is one.
+fn with_wifi_interface(f: impl FnOnce(HANDLE, &GUID)) {
     unsafe {
         let mut neg_ver: u32 = 0;
         let mut handle = HANDLE::default();
@@ -2484,10 +2514,7 @@ fn wlan_delete_profile(ssid: &str) {
         let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
         if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
             if let Some((guid, _)) = pick_wifi_interface(&*list_ptr) {
-                let rc = WlanDeleteProfile(handle, &guid, PCWSTR(ssid_w.as_ptr()), None);
-                if rc != 0 {
-                    log::warn!("WlanDeleteProfile failed for '{ssid}' (win32 error {rc})");
-                }
+                f(handle, &guid);
             }
             WlanFreeMemory(list_ptr as *const c_void);
         }
@@ -2495,25 +2522,23 @@ fn wlan_delete_profile(ssid: &str) {
     }
 }
 
+fn wlan_delete_profile(ssid: &str) {
+    let ssid_w: Vec<u16> = OsStr::new(ssid).encode_wide().chain(Some(0)).collect();
+    with_wifi_interface(|handle, guid| {
+        let rc = unsafe { WlanDeleteProfile(handle, guid, PCWSTR(ssid_w.as_ptr()), None) };
+        if rc != 0 {
+            log::warn!("WlanDeleteProfile failed for '{ssid}' (win32 error {rc})");
+        }
+    });
+}
+
 fn wlan_disconnect() {
-    unsafe {
-        let mut neg_ver: u32 = 0;
-        let mut handle = HANDLE::default();
-        if WlanOpenHandle(2, None, &mut neg_ver, &mut handle) != 0 {
-            return;
+    with_wifi_interface(|handle, guid| {
+        let rc = unsafe { WlanDisconnect(handle, guid, None) };
+        if rc != 0 {
+            log::warn!("WlanDisconnect failed (win32 error {rc})");
         }
-        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
-        if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
-            if let Some((guid, _)) = pick_wifi_interface(&*list_ptr) {
-                let rc = WlanDisconnect(handle, &guid, None);
-                if rc != 0 {
-                    log::warn!("WlanDisconnect failed (win32 error {rc})");
-                }
-            }
-            WlanFreeMemory(list_ptr as *const c_void);
-        }
-        let _ = WlanCloseHandle(handle, None);
-    }
+    });
 }
 
 // ============================================================================
@@ -2653,16 +2678,17 @@ fn read_pnp_bt_info() -> PnpBtInfo {
             return out;
         };
 
-        let mut idx = 0u32;
-        let mut dev_info = SP_DEVINFO_DATA {
-            cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
-            ..Default::default()
-        };
         let mut id_buf = [0u16; 512];
         let mut prop_buf = [0u8; 512];
 
-        while SetupDiEnumDeviceInfo(hdevinfo, idx, &mut dev_info).is_ok() {
-            idx += 1;
+        for idx in 0u32.. {
+            let mut dev_info = SP_DEVINFO_DATA {
+                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            if SetupDiEnumDeviceInfo(hdevinfo, idx, &mut dev_info).is_err() {
+                break;
+            }
             let mut req_chars = 0u32;
             if SetupDiGetDeviceInstanceIdW(
                 hdevinfo,
@@ -2672,19 +2698,11 @@ fn read_pnp_bt_info() -> PnpBtInfo {
             )
             .is_err()
             {
-                dev_info = SP_DEVINFO_DATA {
-                    cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
-                    ..Default::default()
-                };
                 continue;
             }
             let len = id_buf.iter().position(|&c| c == 0).unwrap_or(id_buf.len());
             let inst_id = String::from_utf16_lossy(&id_buf[..len]);
             if !inst_id.starts_with("BTH") {
-                dev_info = SP_DEVINFO_DATA {
-                    cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
-                    ..Default::default()
-                };
                 continue;
             }
 
@@ -2771,11 +2789,6 @@ fn read_pnp_bt_info() -> PnpBtInfo {
                     out.ble_connected.push((m, name, bat_pct));
                 }
             }
-
-            dev_info = SP_DEVINFO_DATA {
-                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
-                ..Default::default()
-            };
         }
 
         let _ = SetupDiDestroyDeviceInfoList(hdevinfo);
@@ -3583,87 +3596,6 @@ fn fit_artwork_dims(src_w: u32, src_h: u32, max_dim: u32) -> Option<(u32, u32)> 
     }
 }
 
-fn extract_accent_rgb(premul_rgba: &[u8]) -> [u8; 3] {
-    const BUCKETS: usize = 24;
-    let mut bw = [0.0f64; BUCKETS];
-    let mut br = [0.0f64; BUCKETS];
-    let mut bg = [0.0f64; BUCKETS];
-    let mut bb = [0.0f64; BUCKETS];
-    let mut avg_r = 0.0f64;
-    let mut avg_g = 0.0f64;
-    let mut avg_b = 0.0f64;
-    let mut avg_cnt = 0u64;
-
-    for px in premul_rgba.chunks_exact(4) {
-        let a = px[3];
-        if a < 64 {
-            continue;
-        }
-        let af = a as f64 / 255.0;
-        let r = (px[0] as f64 / 255.0 / af).clamp(0.0, 1.0);
-        let g = (px[1] as f64 / 255.0 / af).clamp(0.0, 1.0);
-        let b = (px[2] as f64 / 255.0 / af).clamp(0.0, 1.0);
-        avg_r += r;
-        avg_g += g;
-        avg_b += b;
-        avg_cnt += 1;
-
-        let max = r.max(g).max(b);
-        let min = r.min(g).min(b);
-        let delta = max - min;
-        let lum = (max + min) * 0.5;
-        let sat = if delta <= 1e-4 {
-            0.0
-        } else {
-            delta / (1.0 - (2.0 * lum - 1.0).abs()).max(1e-4)
-        };
-        if max < 0.14 || min > 0.90 || sat < 0.22 {
-            continue;
-        }
-
-        let hue = if (max - r).abs() <= 1e-6 {
-            ((g - b) / delta).rem_euclid(6.0)
-        } else if (max - g).abs() <= 1e-6 {
-            ((b - r) / delta) + 2.0
-        } else {
-            ((r - g) / delta) + 4.0
-        };
-        let idx = ((hue / 6.0) * BUCKETS as f64).floor() as usize % BUCKETS;
-        let weight = sat * sat * (0.35 + 0.65 * (1.0 - (lum - 0.5).abs() * 1.6).max(0.1));
-        bw[idx] += weight;
-        br[idx] += r * weight;
-        bg[idx] += g * weight;
-        bb[idx] += b * weight;
-    }
-
-    let mut best_idx = None;
-    let mut best_w = 0.0f64;
-    for (i, &w) in bw.iter().enumerate() {
-        if w > best_w {
-            best_w = w;
-            best_idx = Some(i);
-        }
-    }
-
-    if let Some(i) = best_idx {
-        let w = bw[i];
-        return [
-            ((br[i] / w) * 255.0).round().clamp(0.0, 255.0) as u8,
-            ((bg[i] / w) * 255.0).round().clamp(0.0, 255.0) as u8,
-            ((bb[i] / w) * 255.0).round().clamp(0.0, 255.0) as u8,
-        ];
-    }
-    if avg_cnt > 0 {
-        let c = avg_cnt as f64;
-        return [
-            ((avg_r / c) * 255.0).round().clamp(0.0, 255.0) as u8,
-            ((avg_g / c) * 255.0).round().clamp(0.0, 255.0) as u8,
-            ((avg_b / c) * 255.0).round().clamp(0.0, 255.0) as u8,
-        ];
-    }
-    [128, 128, 138]
-}
-
 fn decode_media_thumbnail(
     props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
     art_gen: u64,
@@ -3698,12 +3630,10 @@ fn decode_media_thumbnail(
         return None;
     }
     let rgba = pixels.to_vec();
-    let accent_rgb = extract_accent_rgb(&rgba);
     Some(MediaArtwork {
         width: out_w,
         height: out_h,
         rgba: Arc::new(rgba),
-        accent_rgb,
         gen: art_gen,
     })
 }
@@ -3757,6 +3687,15 @@ fn session_is_playing(session: &GlobalSystemMediaTransportControlsSession) -> bo
         .and_then(|pi| pi.PlaybackStatus())
         .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
         .unwrap_or(false)
+}
+
+/// Playback position and duration in seconds.
+fn session_timeline(session: &GlobalSystemMediaTransportControlsSession) -> Option<(f64, f64)> {
+    let tl = session.GetTimelineProperties().ok()?;
+    let start = tl.StartTime().ok()?.Duration;
+    let end = tl.EndTime().ok()?.Duration;
+    let pos = tl.Position().ok()?.Duration;
+    Some(timeline_to_secs(start, end, pos))
 }
 
 fn session_shuffle_active(session: &GlobalSystemMediaTransportControlsSession) -> Option<bool> {
@@ -4139,16 +4078,7 @@ impl MediaWatcher {
         let playing = info.playing;
         let shuffle = session_shuffle_active(session);
 
-        let (pos_secs, dur_secs) = session
-            .GetTimelineProperties()
-            .ok()
-            .and_then(|tl| {
-                let start = tl.StartTime().ok()?.Duration;
-                let end = tl.EndTime().ok()?.Duration;
-                let pos = tl.Position().ok()?.Duration;
-                Some(timeline_to_secs(start, end, pos))
-            })
-            .unwrap_or((0.0, 0.0));
+        let (pos_secs, dur_secs) = session_timeline(session).unwrap_or((0.0, 0.0));
 
         if let Ok(mut s) = snap_arc().lock() {
             s.media_available = !title.is_empty() || !artist.is_empty();
@@ -4216,12 +4146,7 @@ impl MediaWatcher {
             })
             .unwrap_or((0.0, 0.0, false, 0));
         if !dur.is_finite() || dur <= 0.0 {
-            if let Some((tp, td)) = session.GetTimelineProperties().ok().and_then(|tl| {
-                let start = tl.StartTime().ok()?.Duration;
-                let end = tl.EndTime().ok()?.Duration;
-                let p = tl.Position().ok()?.Duration;
-                Some(timeline_to_secs(start, end, p))
-            }) {
+            if let Some((tp, td)) = session_timeline(session) {
                 pos = tp;
                 dur = td;
             }
@@ -4306,7 +4231,7 @@ impl MediaWatcher {
                 MediaAction::PlayPause => VK_MEDIA_PLAY_PAUSE,
                 MediaAction::Next => VK_MEDIA_NEXT_TRACK,
             };
-            send_media_key(vk);
+            crate::hooks::tap_key(vk);
         }
     }
 }
@@ -4317,42 +4242,50 @@ impl Drop for MediaWatcher {
     }
 }
 
-fn send_media_key(vk: VIRTUAL_KEY) {
-    let inputs = [
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    wScan: 0,
-                    dwFlags: Default::default(),
-                    time: 0,
-                    dwExtraInfo: INJECT_MAGIC,
-                },
-            },
-        },
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: INJECT_MAGIC,
-                },
-            },
-        },
-    ];
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::NetworkManagement::WiFi::wlan_interface_state_disconnected;
+
+    #[test]
+    fn coalescing_keeps_the_order_of_other_commands() {
+        let (tx, rx) = mpsc::channel();
+        for c in [
+            Cmd::SetBrightness(20),
+            Cmd::SetBrightness(30),
+            Cmd::SetWifiRadio(false),
+            Cmd::SetWifiRadio(true),
+        ] {
+            tx.send(c).unwrap();
+        }
+        let (mut pending, mut pct) = (None, 10);
+        coalesce(&rx, &mut pending, |c| match c {
+            Cmd::SetBrightness(p) => {
+                pct = *p;
+                true
+            }
+            _ => false,
+        });
+        assert_eq!(pct, 30);
+        assert!(matches!(pending, Some(Cmd::SetWifiRadio(false))));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::SetWifiRadio(true))));
+    }
+
+    #[test]
+    fn refresh_time_counts_as_a_change_only_while_playing() {
+        let at = |ms, playing| {
+            visible_state(SystemSnapshot {
+                media_timeline_updated_ms: ms,
+                media_playing: playing,
+                ..Default::default()
+            })
+        };
+        assert!(at(1, false) == at(2, false));
+        assert!(at(1, true) != at(2, true));
+        assert!(at(1, true) != at(1, false));
+    }
+    use windows::Win32::NetworkManagement::WiFi::{
+        wlan_interface_state_disconnected, DOT11_CIPHER_ALGO_CCMP, DOT11_CIPHER_ALGO_GCMP_256,
+    };
 
     #[test]
     fn normalize_profile_bss_type_handles_zero_and_preserves_valid_values() {
@@ -4728,31 +4661,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_accent_rgb_prefers_vibrant_and_falls_back() {
-        // Mostly dark/gray pixels with a cluster of vibrant teal
-        let mut img = Vec::new();
-        for _ in 0..80 {
-            img.extend_from_slice(&[20, 20, 22, 255]);
-        }
-        for _ in 0..20 {
-            img.extend_from_slice(&[200, 200, 200, 255]);
-        }
-        for _ in 0..15 {
-            img.extend_from_slice(&[20, 200, 180, 255]);
-        }
-        let accent = extract_accent_rgb(&img);
-        assert!(accent[1] > 150 && accent[2] > 140 && accent[0] < 80, "got {accent:?}");
-
-        // Pure grayscale image falls back to average gray
-        let gray: Vec<u8> = [100u8, 100, 100, 255].repeat(16);
-        assert_eq!(extract_accent_rgb(&gray), [100, 100, 100]);
-
-        // Fully transparent image falls back to neutral default
-        let empty: Vec<u8> = [0u8, 0, 0, 0].repeat(8);
-        assert_eq!(extract_accent_rgb(&empty), [128, 128, 138]);
-    }
-
-    #[test]
     fn fit_artwork_dims_preserves_aspect_ratio() {
         assert_eq!(fit_artwork_dims(0, 100, 128), None);
         assert_eq!(fit_artwork_dims(64, 64, 128), Some((64, 64)));
@@ -4848,7 +4756,6 @@ mod tests {
             width: 1,
             height: 1,
             rgba: Arc::new(vec![byte, byte, byte, 255]),
-            accent_rgb: [byte, byte, byte],
             gen,
         };
         let key = ("Video".to_string(), "Channel".to_string(), String::new());

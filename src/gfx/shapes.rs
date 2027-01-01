@@ -1,4 +1,4 @@
-use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Transform};
+use tiny_skia::{BlendMode, Color, FillRule, Paint, Path, PathBuilder, Pixmap, Transform};
 
 /// Builds a rounded rectangle path.
 pub fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
@@ -118,35 +118,6 @@ pub fn circle(cx: f32, cy: f32, r: f32) -> Option<Path> {
     PathBuilder::from_circle(cx, cy, r)
 }
 
-/// Builds a macOS-style superellipse (squircle, n ≈ 5) inside `(x, y, w, h)`.
-#[allow(dead_code)]
-pub fn squircle(x: f32, y: f32, w: f32, h: f32) -> Option<Path> {
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    let cx = x + w * 0.5;
-    let cy = y + h * 0.5;
-    let rx = w * 0.5;
-    let ry = h * 0.5;
-    let exp = 2.0 / 5.0; // superellipse n = 5
-    let steps = 64;
-    let mut pb = PathBuilder::new();
-    for i in 0..steps {
-        let t = (i as f32 / steps as f32) * std::f32::consts::TAU;
-        let ct = t.cos();
-        let st = t.sin();
-        let px = cx + rx * ct.abs().powf(exp) * ct.signum();
-        let py = cy + ry * st.abs().powf(exp) * st.signum();
-        if i == 0 {
-            pb.move_to(px, py);
-        } else {
-            pb.line_to(px, py);
-        }
-    }
-    pb.close();
-    pb.finish()
-}
-
 /// Sapling's leaf mark in a `size` square. The vein is a hole, so fill it with `fill_path_even_odd`.
 pub fn leaf(x: f32, y: f32, size: f32) -> Option<Path> {
     let p = |px: f32, py: f32| (x + px * size, y + py * size);
@@ -183,10 +154,62 @@ pub fn fill_path_even_odd(pixmap: &mut Pixmap, path: &Path, color: Color) {
     pixmap.fill_path(path, &paint, FillRule::EvenOdd, Transform::identity(), None);
 }
 
+/// Translucent fills covering at least this many pixels go through `fill_mostly_blank`.
+const MIN_BLANK_FILL: f32 = 4096.0;
+
+/// Fills a translucent `path` where `pixmap` is still mostly blank, as it is for panel backgrounds.
+/// Blank pixels can be written without blending, which is about ten times faster; the few others are
+/// set aside and blended by hand. Same result as tiny-skia. False, with nothing drawn, if too few are blank.
+fn fill_mostly_blank(pixmap: &mut Pixmap, path: &Path, paint: &Paint) -> bool {
+    let b = path.bounds();
+    let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
+    let (x0, x1) = (((b.left() - 1.0).max(0.0) as usize).min(w), ((b.right() + 2.0).max(0.0) as usize).min(w));
+    let (y0, y1) = (((b.top() - 1.0).max(0.0) as usize).min(h), ((b.bottom() + 2.0).max(0.0) as usize).min(h));
+    let max_used = (x1 - x0) * (y1 - y0) / 8;
+    let mut used: Vec<(usize, [u8; 4])> = Vec::new();
+    let data = pixmap.data_mut();
+    for y in y0..y1 {
+        let row = (y * w + x0) * 4..(y * w + x1) * 4;
+        for (c, chunk) in data[row.clone()].chunks(64).enumerate() {
+            if chunk.iter().fold(0, |any, v| any | v) == 0 {
+                continue;
+            }
+            for (i, px) in chunk.as_chunks::<4>().0.iter().enumerate() {
+                if *px != [0; 4] {
+                    used.push((row.start + c * 64 + i * 4, *px));
+                }
+            }
+        }
+        if used.len() > max_used {
+            return false;
+        }
+    }
+    for (at, _) in &used {
+        data[*at..*at + 4].fill(0);
+    }
+    let paint = Paint { blend_mode: BlendMode::Source, ..paint.clone() };
+    pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
+    let data = pixmap.data_mut();
+    for (at, old) in used {
+        let inv = 255 - data[at + 3] as u16;
+        for (new, old) in data[at..at + 4].iter_mut().zip(old) {
+            *new += ((old as u16 * inv + 255) >> 8) as u8;
+        }
+    }
+    true
+}
+
 pub fn fill_path(pixmap: &mut Pixmap, path: &Path, color: Color) {
     let mut paint = Paint::default();
     paint.set_color(color);
     paint.anti_alias = true;
+    let b = path.bounds();
+    if !color.is_opaque()
+        && b.width() * b.height() >= MIN_BLANK_FILL
+        && fill_mostly_blank(pixmap, path, &paint)
+    {
+        return;
+    }
     pixmap.fill_path(
         path,
         &paint,
@@ -221,7 +244,6 @@ pub fn stroke_path_round(pixmap: &mut Pixmap, path: &Path, color: Color, width: 
 }
 
 /// Renders at 4x resolution and 4x4 box-filter downsamples into `dst` at `(dst_x, dst_y)`.
-#[allow(dead_code)]
 pub fn draw_ssaa_4x<F>(dst: &mut Pixmap, dst_x: i32, dst_y: i32, w: u32, h: u32, draw_fn: F)
 where
     F: FnOnce(&mut Pixmap),
@@ -382,6 +404,28 @@ pub fn draw_clear_glass_pill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_fill_matches_tiny_skia() {
+        let body = rounded_rect(-20.3, 9.7, 180.6, 95.2, 28.0).unwrap();
+        for alpha in [3, 48, 127, 224, 254] {
+            let mut paint = Paint { anti_alias: true, ..Paint::default() };
+            paint.set_color(Color::from_rgba8(245, 130, 7, alpha));
+            let mut fast = Pixmap::new(150, 100).unwrap();
+            for (i, px) in fast.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate().step_by(11) {
+                let a = (i * 7 % 256) as u8;
+                *px = [a, a / 2, a / 3, a];
+            }
+            let mut plain = fast.clone();
+            assert!(fill_mostly_blank(&mut fast, &body, &paint));
+            plain.fill_path(&body, &paint, FillRule::Winding, Transform::identity(), None);
+            assert!(fast == plain, "alpha {alpha}");
+        }
+        let mut busy = Pixmap::new(150, 100).unwrap();
+        busy.fill(Color::WHITE);
+        let before = busy.clone();
+        assert!(!fill_mostly_blank(&mut busy, &body, &Paint::default()) && busy == before);
+    }
 
     fn bounds_are_finite(path: &Path) -> bool {
         let b = path.bounds();
